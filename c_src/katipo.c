@@ -1575,8 +1575,9 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
                      eopts.curlopt_cacert);
   }
   #if LIBCURL_VERSION_NUM >= 0x075700 /* Available since 7.87.0 */
-  /* CA cache only works when CAPATH is not set (single file, not directory) */
-  if (eopts.curlopt_capath == NULL && eopts.curlopt_ca_cache_timeout != 0) {
+  /* CA cache only works when CAPATH is not set (single file, not
+   * directory). 0 is passed on too: it is how curl is told not to cache. */
+  if (eopts.curlopt_capath == NULL) {
     curl_easy_setopt(conn->easy, CURLOPT_CA_CACHE_TIMEOUT, eopts.curlopt_ca_cache_timeout);
   }
   #endif

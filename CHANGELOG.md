@@ -184,6 +184,9 @@ All notable changes to this project are documented here. This project follows
   non-zero size, and curl would then have read the body from the port's
   standard input, which is the pipe from Erlang. The port now exits on
   any failed allocation, which its worker takes as any port death.
+- `ca_cache_timeout => 0` did not turn off curl's CA cache, as documented:
+  the port set `CURLOPT_CA_CACHE_TIMEOUT` only for a value other than 0,
+  so 0 left curl's default of a day. It is now passed on.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a
