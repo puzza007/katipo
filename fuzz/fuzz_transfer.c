@@ -267,7 +267,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
       if (over) {
         /* curl_easy_pause failed, and arms nothing more: the port must
          * end the transfer then and there. */
-        FUZZ_ASSERT(redelivered == 0 && global.active_conns == NULL);
+        FUZZ_ASSERT(redelivered == 0 && any_conn(&global) == NULL);
         failed = 1;
         ended = 1;
         held = NULL;
@@ -308,7 +308,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   if (!ended) {
     complete_conn(&global, conn, ok ? CURLE_OK : CURLE_RECV_ERROR);
   }
-  FUZZ_ASSERT(global.active_conns == NULL);
+  FUZZ_ASSERT(any_conn(&global) == NULL);
 
   {
     size_t total = evbuffer_get_length(out);

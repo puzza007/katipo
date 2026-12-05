@@ -22,6 +22,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <ei.h>
 #include <curl/curl.h>
 
@@ -36,6 +37,30 @@
 /* A buffered body goes to Erlang in one {packet, 4} frame, after its term,
  * and the frame length is 32 bits; the slack covers the term. */
 #define MAX_BUFFERED_BODY ((size_t)UINT32_MAX - 16 * 1024 * 1024)
+
+/* CURLMOPT_MAXCONNECTS when the pool sets neither it nor
+ * max_total_connections: more connections than a worker usually has open,
+ * or half the open-file limit if that is less. */
+#define DEFAULT_MAXCONNECTS 1024L
+
+/* Frames from Erlang are read into a buffer this size, as many to a read
+ * as fit; a larger one is read into a buffer of its own. The fuzz target
+ * makes it small, to reach both with small inputs. */
+#ifndef KATIPO_RBUF_SIZE
+#define KATIPO_RBUF_SIZE (256 * 1024)
+#endif
+
+/* Writes to Erlang: libevent's default cap on a single write, and the cap
+ * and pipe size once a frame is this large (size_writes). */
+#define SMALL_WRITE (16 * 1024)
+#define LARGE_FRAME (64 * 1024)
+#define LARGE_WRITE (1024 * 1024)
+#define LARGE_PIPE (1024 * 1024)
+
+/* Linux's, which glibc declares only under _GNU_SOURCE. */
+#if defined(__linux__) && !defined(F_SETPIPE_SZ)
+#define F_SETPIPE_SZ 1031
+#endif
 
 #define K_CURLOPT_CONNECTTIMEOUT_MS 5
 #define K_CURLOPT_FOLLOWLOCATION 6
@@ -83,13 +108,24 @@ typedef struct _GlobalInfo {
   CURLM *multi;
   CURLSH *shobject;
   int still_running;
-  size_t to_get;
   curl_version_info_data *ver;
   struct bufferevent *to_erlang;
-  struct bufferevent *from_erlang;
-  /* Intrusive list of in-flight transfers so a cancel can find and abort a
-   * specific request by its {pid, ref} identity. */
-  struct _ConnInfo *active_conns;
+  int pipe_grown; /* to_erlang's pipe has been made larger, or tried */
+  /* Reading frames from Erlang (erl_input): rbuf holds rlen bytes, whole
+   * frames and the start of the next; a frame too large for it is read
+   * straight into fbuf, which has fhave of its flen bytes so far. */
+  struct event *from_erlang;
+  char *rbuf;
+  size_t rlen;
+  char *fbuf;
+  size_t flen, fhave;
+  /* The in-flight transfers, hashed by ref, so that a command (a cancel,
+   * or a flow or body command, one per chunk) finds its own by its
+   * {pid, ref} identity without a scan, which made many concurrent
+   * streams quadratic. nbuckets is a power of two, and at least nconns. */
+  struct _ConnInfo **buckets;
+  size_t nbuckets;
+  size_t nconns;
 } GlobalInfo;
 
 typedef struct _ConnInfo {
@@ -168,7 +204,7 @@ typedef struct _ConnInfo {
   double pretransfer_time;
   double redirect_time;
   double starttransfer_time;
-  struct _ConnInfo *prev, *next; /* GlobalInfo.active_conns list links */
+  struct _ConnInfo *hnext; /* GlobalInfo.buckets chain */
 } ConnInfo;
 
 typedef struct _SockInfo {
@@ -540,6 +576,37 @@ static void add_frame_len(struct evbuffer *out, size_t len) {
   }
 }
 
+/* Size writes to Erlang for the response body just queued, frame_len
+ * bytes with its term. libevent writes at most 16 KB to a call, and a
+ * pipe holds 64 KB, so a 1 MB body took dozens of writes, each a wakeup
+ * of the port and of the VM. Small responses, though, reach the VM best
+ * in that even stream: a larger cap for every frame cost them throughput.
+ * So the cap follows the body last queued, unless a large one is still
+ * waiting to be written, and the pipe grows, where Linux allows it, once
+ * the first large one is queued. Not before: an unprivileged user's pipes
+ * share a budget (pipe-user-pages-soft), and once it is spent every new
+ * pipe the user opens is small. */
+static void size_writes(GlobalInfo *global, size_t frame_len) {
+  if (frame_len < LARGE_FRAME) {
+    if (evbuffer_get_length(bufferevent_get_output(global->to_erlang)) <
+        LARGE_FRAME) {
+      (void)bufferevent_set_max_single_write(global->to_erlang, SMALL_WRITE);
+    }
+    return;
+  }
+#ifdef __linux__
+  if (!global->pipe_grown) {
+    evutil_socket_t fd = bufferevent_getfd(global->to_erlang);
+
+    global->pipe_grown = 1;
+    if (fd >= 0) {
+      (void)fcntl(fd, F_SETPIPE_SZ, LARGE_PIPE); /* best effort */
+    }
+  }
+#endif
+  (void)bufferevent_set_max_single_write(global->to_erlang, LARGE_WRITE);
+}
+
 static void send_to_erlang(GlobalInfo *global, char *buffer, size_t buffer_len) {
   struct evbuffer *out = bufferevent_get_output(global->to_erlang);
 
@@ -566,16 +633,35 @@ static int is_interim_status_line(const char *header, size_t len) {
   return space != NULL && space + 1 < header + len && space[1] == '1';
 }
 
+/* [{Name, Seconds}] for the seven timings. Encoded term by term:
+ * ei_x_format parses its format string on every call, which cost more
+ * than all the rest of a response's encoding. */
 static void encode_metrics(ei_x_buff *result, ConnInfo *conn) {
-  if (ei_x_format_wo_ver(result,
-        "[{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f}]",
-        "total_time", conn->total_time,
-        "namelookup_time", conn->namelookup_time,
-        "connect_time", conn->connect_time,
-        "appconnect_time", conn->appconnect_time,
-        "pretransfer_time", conn->pretransfer_time,
-        "redirect_time", conn->redirect_time,
-        "starttransfer_time", conn->starttransfer_time)) {
+  const struct {
+    const char *name;
+    double value;
+  } metrics[] = {
+    { "total_time", conn->total_time },
+    { "namelookup_time", conn->namelookup_time },
+    { "connect_time", conn->connect_time },
+    { "appconnect_time", conn->appconnect_time },
+    { "pretransfer_time", conn->pretransfer_time },
+    { "redirect_time", conn->redirect_time },
+    { "starttransfer_time", conn->starttransfer_time },
+  };
+  const int n = (int)(sizeof(metrics) / sizeof(metrics[0]));
+
+  if (ei_x_encode_list_header(result, n)) {
+    errx(2, "Failed to encode metrics");
+  }
+  for (int i = 0; i < n; i++) {
+    if (ei_x_encode_tuple_header(result, 2) ||
+        ei_x_encode_atom(result, metrics[i].name) ||
+        ei_x_encode_double(result, metrics[i].value)) {
+      errx(2, "Failed to encode metrics");
+    }
+  }
+  if (ei_x_encode_empty_list(result)) {
     errx(2, "Failed to encode metrics");
   }
 }
@@ -678,10 +764,13 @@ static void send_ok_to_erlang(ConnInfo *conn) {
 
   encode_metrics(&msg, conn);
 
-  begin_body_frame(out, &msg, evbuffer_get_length(conn->body));
+  size_t body_len = evbuffer_get_length(conn->body);
+
+  begin_body_frame(out, &msg, body_len);
   if (evbuffer_add_buffer(out, conn->body)) {
     errx(2, "evbuffer_add_buffer");
   }
+  size_writes(conn->global, msg.index + body_len);
   ei_x_free(&msg);
 }
 
@@ -726,6 +815,7 @@ static void send_chunk_to_erlang(ConnInfo *conn, void *data, size_t len) {
   if (evbuffer_add(out, data, len)) {
     errx(2, "evbuffer_add");
   }
+  size_writes(conn->global, prefix.index + len);
   ei_x_free(&prefix);
 }
 
@@ -786,24 +876,67 @@ static void send_demand_to_erlang(ConnInfo *conn) {
   ei_x_free(&result);
 }
 
-static void register_conn(GlobalInfo *global, ConnInfo *conn) {
-  conn->prev = NULL;
-  conn->next = global->active_conns;
-  if (conn->next) {
-    conn->next->prev = conn;
+/* A ref's bucket: FNV-1a over its id words, which are what tell one ref
+ * from another made by the same node. */
+static ConnInfo **ref_bucket(GlobalInfo *global, const erlang_ref *ref) {
+  uint64_t h = 14695981039346656037ULL;
+  int words = ref->len;
+
+  if (words > (int)(sizeof(ref->n) / sizeof(ref->n[0]))) {
+    words = (int)(sizeof(ref->n) / sizeof(ref->n[0]));
   }
-  global->active_conns = conn;
+  /* ei_cmp_refs takes missing words for zeros, so leave out zeros at the
+   * end: refs it finds equal must share a bucket. */
+  while (words > 0 && ref->n[words - 1] == 0) {
+    words--;
+  }
+  for (int i = 0; i < words; i++) {
+    h = (h ^ ref->n[i]) * 1099511628211ULL;
+  }
+  return &global->buckets[(size_t)(h ^ (h >> 32)) & (global->nbuckets - 1)];
 }
 
-/* O(1) removal thanks to the prev link; no head-to-node scan. */
-static void unlink_conn(GlobalInfo *global, ConnInfo *conn) {
-  if (conn->prev) {
-    conn->prev->next = conn->next;
-  } else {
-    global->active_conns = conn->next;
+static void hash_conn(GlobalInfo *global, ConnInfo *conn) {
+  ConnInfo **bucket = ref_bucket(global, conn->ref);
+
+  conn->hnext = *bucket;
+  *bucket = conn;
+}
+
+/* Make n buckets, and rehash every transfer into them. */
+static void resize_buckets(GlobalInfo *global, size_t n) {
+  ConnInfo **old = global->buckets;
+  size_t oldn = global->nbuckets;
+
+  global->buckets = xcalloc(n, sizeof(*global->buckets));
+  global->nbuckets = n;
+  for (size_t i = 0; i < oldn; i++) {
+    for (ConnInfo *conn = old[i], *next; conn != NULL; conn = next) {
+      next = conn->hnext;
+      hash_conn(global, conn);
+    }
   }
-  if (conn->next) {
-    conn->next->prev = conn->prev;
+  free(old);
+}
+
+/* Once conn->ref is set. */
+static void register_conn(GlobalInfo *global, ConnInfo *conn) {
+  if (global->nconns >= global->nbuckets) {
+    resize_buckets(global, global->nbuckets * 2);
+  }
+  hash_conn(global, conn);
+  global->nconns++;
+}
+
+/* A walk of conn's bucket, which holds about one transfer. */
+static void unlink_conn(GlobalInfo *global, ConnInfo *conn) {
+  for (ConnInfo **p = ref_bucket(global, conn->ref); *p != NULL;
+       p = &(*p)->hnext) {
+    if (*p == conn) {
+      *p = conn->hnext;
+      global->nconns--;
+      return;
+    }
   }
 }
 
@@ -835,7 +968,7 @@ static void free_conn(GlobalInfo *global, ConnInfo *conn) {
  * already completed or was cancelled. */
 static ConnInfo *find_conn(GlobalInfo *global, erlang_pid *pid,
                            erlang_ref *ref) {
-  for (ConnInfo *conn = global->active_conns; conn; conn = conn->next) {
+  for (ConnInfo *conn = *ref_bucket(global, ref); conn; conn = conn->hnext) {
     if (ei_cmp_refs(conn->ref, ref) == 0 && ei_cmp_pids(conn->pid, pid) == 0) {
       return conn;
     }
@@ -845,7 +978,7 @@ static ConnInfo *find_conn(GlobalInfo *global, erlang_pid *pid,
 
 /* Abort the in-flight transfer matching {pid, ref}, if we still have it. No
  * response is sent to Erlang -- the request is simply dropped. A no-op if the
- * request already completed (already removed from active_conns). */
+ * request already completed. */
 static void cancel_conn(GlobalInfo *global, erlang_pid *pid, erlang_ref *ref) {
   ConnInfo *conn = find_conn(global, pid, ref);
   if (conn) {
@@ -1484,10 +1617,10 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
     errx(2, "Failed to allocate response buffers, exiting!\n");
   }
   conn->global = global;
-  register_conn(global, conn);
   conn->url = url;
   conn->pid = pid;
   conn->ref = ref;
+  register_conn(global, conn);
   conn->req_headers = req_headers;
   conn->req_cookies = req_cookies;
   conn->post_data = body->data;
@@ -1547,6 +1680,13 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
   curl_easy_setopt(conn->easy, CURLOPT_VERBOSE, eopts.curlopt_verbose);
   curl_easy_setopt(conn->easy, CURLOPT_ERRORBUFFER, conn->error);
   curl_easy_setopt(conn->easy, CURLOPT_PRIVATE, conn);
+  /* SIGPIPE is ignored for the whole port (main), so curl need not swap
+   * in its own handler around every call it makes for the transfer. Only
+   * with an asynchronous resolver: the synchronous one times a lookup out
+   * with SIGALRM, which this would turn off. */
+  if (global->ver->features & CURL_VERSION_ASYNCHDNS) {
+    curl_easy_setopt(conn->easy, CURLOPT_NOSIGNAL, 1L);
+  }
   /* decode: curl asks for every encoding it can decode, and decodes the
    * body; otherwise the body is as the server sent it, and any
    * Accept-Encoding is the caller's own. */
@@ -1972,10 +2112,10 @@ static void free_eopts(EasyOpts *eopts) {
 }
 
 /* Decode and act on one complete frame from Erlang: a request, or a
- * cancel or flow command. buf holds the term, version byte first; the
- * caller frees it. Split out of erl_input so the decoding can be fuzzed
- * without the pipe (see fuzz/). */
-/* One frame from Erlang, len bytes. */
+ * cancel or flow command. buf holds the term, version byte first; it is
+ * the caller's, and good only for the call. Split out of erl_input so the
+ * decoding can be fuzzed without the pipe (see fuzz/). The frame is len
+ * bytes. */
 static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
   int index;
   int version;
@@ -2092,6 +2232,8 @@ static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
     goto cleanup;
   }
 
+  /* Erlang leaves out an option at its default here, so keep
+   * ?PORT_DEFAULTS (src/katipo_internal.hrl) in step. */
   eopts = (EasyOpts){
       .curlopt_connecttimeout_ms = 30000,
       .curlopt_ssl_verifyhost = 2,
@@ -2132,64 +2274,131 @@ cleanup:
   free_eopts(&eopts);
 }
 
-static void erl_input(struct bufferevent *ev, void *arg) {
-  (void)ev; /* reads global->from_erlang, not this handle */
-  u_int32_t len;
-  size_t data_read;
-  char *buf;
+/* Act on one frame. Valid ETF always starts with version tag 131. A
+ * mismatch means the pipe framing is corrupt and unrecoverable (we can no
+ * longer trust subsequent length prefixes), so exit and let the supervisor
+ * restart the port with a fresh pipe. Well-framed terms that merely decode
+ * to the wrong shape are handled gracefully via the `goto cleanup` path in
+ * handle_frame, which replies with an error and continues. */
+static void dispatch_frame(GlobalInfo *global, char *buf, size_t len) {
+  if (len < 1 || (unsigned char)buf[0] != 131) {
+    errx(2, "Invalid packet: not an Erlang term (first byte: %u)",
+         len < 1 ? 0u : (unsigned)(unsigned char)buf[0]);
+  }
+  handle_frame(global, buf, len);
+}
 
-  GlobalInfo *global = (GlobalInfo *)arg;
-  struct evbuffer *input = bufferevent_get_input(global->from_erlang);
+/* Act on every whole frame at the front of rbuf, in place, and keep what
+ * follows for the next read. A frame that could not fit in rbuf moves,
+ * as much of it as has arrived, to a buffer of its own. Either way rbuf
+ * is left with room to read into. */
+static void take_frames(GlobalInfo *global) {
+  size_t pos = 0;
 
-  while (global->to_get > 0 || evbuffer_get_length(input) > sizeof(len)) {
-    if (global->to_get > 0) {
-      len = global->to_get;
-      global->to_get = 0;
+  while (global->rlen - pos >= 4) {
+    uint32_t len;
+    size_t have = global->rlen - pos - 4;
+
+    memcpy(&len, global->rbuf + pos, sizeof(len));
+    len = ntohl(len);
+    if (have >= len) {
+      dispatch_frame(global, global->rbuf + pos + 4, len);
+      pos += 4 + (size_t)len;
+    } else if ((size_t)len + 4 > KATIPO_RBUF_SIZE) {
+      global->fbuf = xmalloc(len);
+      memcpy(global->fbuf, global->rbuf + pos + 4, have);
+      global->flen = len;
+      global->fhave = have;
+      pos = global->rlen;
     } else {
-      if (bufferevent_read(global->from_erlang, &len, sizeof(len)) != sizeof(len)) {
-        errx(2, "Couldn't read packet length");
-      }
-      len = ntohl(len);
-    }
-
-    if (evbuffer_get_length(input) < len) {
-      global->to_get = len;
       break;
     }
+  }
+  if (pos > 0) {
+    memmove(global->rbuf, global->rbuf + pos, global->rlen - pos);
+    global->rlen -= pos;
+  }
+}
 
-    /* Peek at first byte — valid ETF always starts with version tag 131.
-     * A mismatch means the pipe framing is corrupt and unrecoverable (we
-     * can no longer trust subsequent length prefixes), so exit and let the
-     * supervisor restart the port with a fresh pipe. Well-framed terms that
-     * merely decode to the wrong shape are handled gracefully via the
-     * `goto cleanup` path in handle_frame, which replies with an error and
-     * continues. */
-    {
-      unsigned char first_byte;
-      if (evbuffer_copyout(input, &first_byte, 1) != 1 || first_byte != 131) {
-        errx(2, "Invalid packet: not an Erlang term (first byte: %u)", first_byte);
+/* Erlang's frames, read from fd (the port's stdin) as it becomes
+ * readable. Not through a bufferevent: libevent 2.1 reads 4 KB at a time
+ * into one, and each frame was then copied out of it, so a 1 MB request
+ * body took 256 reads, each its own turn of the event loop. */
+static void erl_input(evutil_socket_t fd, short what, void *arg) {
+  GlobalInfo *global = (GlobalInfo *)arg;
+  (void)what;
+
+  /* A bounded number of reads, and at most a buffer's worth of frames
+   * acted on, so that curl's sockets and timer get a turn; the event fires
+   * again while there is more to read. */
+  size_t taken = 0;
+
+  for (int reads = 0; reads < 16 && taken < KATIPO_RBUF_SIZE; reads++) {
+    char *into;
+    size_t room;
+    ssize_t n;
+
+    /* room is never 0, which read would report as end of file: fbuf is
+     * dropped once full, and take_frames leaves rbuf with room. */
+    if (global->fbuf != NULL) {
+      into = global->fbuf + global->fhave;
+      room = global->flen - global->fhave;
+    } else {
+      into = global->rbuf + global->rlen;
+      room = KATIPO_RBUF_SIZE - global->rlen;
+    }
+    /* A frame can be up to 4 GB, but macOS fails a read of more than
+     * INT_MAX bytes outright. */
+    if (room > INT_MAX) {
+      room = INT_MAX;
+    }
+    n = read(fd, into, room);
+    if (n == 0) {
+      exit(-1); /* Erlang closed the port */
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
       }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return;
+      }
+      exit(-1);
     }
 
-    buf = (char *)xmalloc(len);
-    /* evbuffer_remove, under bufferevent_read, returns an int, so a frame
-     * of 2 GiB or more, as a body chunk can be, is read in pieces. */
-    for (data_read = 0; data_read < len;) {
-      size_t want = len - data_read;
-      int got;
+    if (global->fbuf == NULL) {
+      global->rlen += (size_t)n;
+      taken += (size_t)n;
+      take_frames(global);
+    } else {
+      global->fhave += (size_t)n;
+      if (global->fhave == global->flen) {
+        char *buf = global->fbuf;
 
-      if (want > INT_MAX) {
-        want = INT_MAX;
+        global->fbuf = NULL;
+        dispatch_frame(global, buf, global->flen);
+        free(buf);
       }
-      got = evbuffer_remove(input, buf + data_read, want);
-      if (got <= 0) {
-        errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
-      }
-      data_read += (size_t)got;
     }
+    /* A short read emptied the pipe: wait for the event to fire again
+     * rather than read once more only to be told EAGAIN. */
+    if ((size_t)n < room) {
+      return;
+    }
+  }
+}
 
-    handle_frame(global, buf, len);
-    free(buf);
+/* Read Erlang's frames from fd. Split out of erlang_init for the fuzz
+ * target, which reads them from a pipe of its own. */
+static void erl_input_init(GlobalInfo *global, evutil_socket_t fd) {
+  global->rbuf = xmalloc(KATIPO_RBUF_SIZE);
+  if (evutil_make_socket_nonblocking(fd) < 0) {
+    errx(2, "Could not make the input non-blocking");
+  }
+  global->from_erlang = event_new(global->evbase, fd, EV_READ | EV_PERSIST,
+                                  erl_input, global);
+  if (global->from_erlang == NULL || event_add(global->from_erlang, NULL)) {
+    errx(2, "Could not watch the input");
   }
 }
 
@@ -2201,21 +2410,20 @@ static void erl_error(struct bufferevent *ev, short event, void *ud) {
 }
 
 static void erlang_init(GlobalInfo *global) {
-  global->from_erlang =
-      bufferevent_socket_new(global->evbase, STDIN_FILENO, 0);
-  if (global->from_erlang == NULL) {
-    errx(2, "bufferevent_socket_new");
-  }
-  bufferevent_setcb(global->from_erlang, erl_input, NULL, erl_error, global);
+  erl_input_init(global, STDIN_FILENO);
 
   global->to_erlang = bufferevent_socket_new(global->evbase, STDOUT_FILENO, 0);
   if (global->to_erlang == NULL) {
     errx(2, "bufferevent_socket_new");
   }
   bufferevent_setcb(global->to_erlang, NULL, NULL, erl_error, global);
+  /* erts hands the port a blocking pipe, in which a write as large as
+   * size_writes allows would hold up the event loop until Erlang had read
+   * nearly all of it. */
+  if (evutil_make_socket_nonblocking(STDOUT_FILENO) < 0) {
+    errx(2, "Could not make the output non-blocking");
+  }
 
-  bufferevent_setwatermark(global->from_erlang, EV_READ, 4, 0);
-  bufferevent_enable(global->from_erlang, EV_READ);
   bufferevent_enable(global->to_erlang, EV_WRITE);
 }
 
@@ -2252,8 +2460,8 @@ static void global_init(GlobalInfo *global) {
     errx(2, "curl_share_setopt DNS failed");
   }
   global->timer_event = evtimer_new(global->evbase, timer_cb, global);
-  global->to_get = 0;
   global->ver = curl_version_info(CURLVERSION_NOW);
+  resize_buckets(global, 256);
 
   curl_multi_setopt(global->multi, CURLMOPT_SOCKETFUNCTION, sock_cb);
   curl_multi_setopt(global->multi, CURLMOPT_SOCKETDATA, global);
@@ -2266,6 +2474,9 @@ int main(int argc, char **argv) {
   int option_index = 0;
   int c;
   long pipelining = 0;
+  long max_total_connections = 0;
+  long maxconnects = -1; /* unset */
+  long default_maxconnects = DEFAULT_MAXCONNECTS;
 
   struct option long_options[] = {
     { "pipelining", required_argument, 0, 'p' },
@@ -2276,15 +2487,26 @@ int main(int argc, char **argv) {
     { 0, 0, 0, 0 }
   };
 
+  /* A write to a connection the peer has closed must fail with EPIPE, not
+   * kill the port: curl leaves SIGPIPE to the application under
+   * CURLOPT_NOSIGNAL. */
+  signal(SIGPIPE, SIG_IGN);
+
   /* Cap RLIMIT_NOFILE to prevent ei_init() failure.
    * ei_init() calls sysconf(_SC_OPEN_MAX) and allocates a tracking structure
    * sized for that many fds. When ulimit is unlimited, sysconf returns
    * LONG_MAX causing malloc to fail with ENOMEM. */
   {
     struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 1048576) {
-      rl.rlim_cur = 1048576;
-      setrlimit(RLIMIT_NOFILE, &rl);
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+      if (rl.rlim_cur > 1048576) {
+        rl.rlim_cur = 1048576;
+        setrlimit(RLIMIT_NOFILE, &rl);
+      }
+      /* Idle connections kept are open files: leave half for the rest. */
+      if (rl.rlim_cur / 2 < (rlim_t)default_maxconnects) {
+        default_maxconnects = (long)(rl.rlim_cur / 2);
+      }
     }
   }
 
@@ -2303,8 +2525,9 @@ int main(int argc, char **argv) {
         curl_multi_setopt(global.multi, CURLMOPT_PIPELINING, pipelining);
         break;
       case 'c':
+        max_total_connections = strtol(optarg, NULL, 10);
         curl_multi_setopt(global.multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
-                          strtol(optarg, NULL, 10));
+                          max_total_connections);
         break;
 #if LIBCURL_VERSION_NUM >= 0x074300 /* 7.67.0 */
       case 's':
@@ -2313,11 +2536,10 @@ int main(int argc, char **argv) {
         break;
 #endif
       case 'm':
-        /* Size it above peak concurrent connections, or leave it unset: an
-         * undersized cache defeats reuse, and the churn leaves half-closed
-         * sockets faster than curl reaps them. */
-        curl_multi_setopt(global.multi, CURLMOPT_MAXCONNECTS,
-                          strtol(optarg, NULL, 10));
+        /* Size it above peak concurrent connections: an undersized cache
+         * defeats reuse, and the churn leaves half-closed sockets faster
+         * than curl reaps them. 0 is curl's own default (see below). */
+        maxconnects = strtol(optarg, NULL, 10);
         break;
       case 'h':
         curl_multi_setopt(global.multi, CURLMOPT_MAX_HOST_CONNECTIONS,
@@ -2328,12 +2550,27 @@ int main(int argc, char **argv) {
     }
   }
 
+  /* Left unset, curl (7.88 and 8.5 at least; 8.23 does not) caps its
+   * connection cache at four times the transfers in the multi handle at
+   * that moment. Each request is a transfer that comes and goes, so every
+   * dip in concurrency closes idle connections the next requests then
+   * reopen: a sixth of all requests at 16 concurrent, over TLS each with a
+   * new handshake. Keep as many as may be open at once instead. */
+  if (maxconnects < 0) {
+    maxconnects = max_total_connections > 0 ? max_total_connections
+                                            : default_maxconnects;
+  }
+  curl_multi_setopt(global.multi, CURLMOPT_MAXCONNECTS, maxconnects);
+
   erlang_init(&global);
 
   event_base_dispatch(global.evbase);
 
   /* Cleanup */
-  bufferevent_free(global.from_erlang);
+  event_free(global.from_erlang);
+  free(global.rbuf);
+  free(global.fbuf);
+  free(global.buckets);
   bufferevent_free(global.to_erlang);
   curl_multi_cleanup(global.multi);
   curl_share_cleanup(global.shobject);

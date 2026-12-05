@@ -11,7 +11,7 @@
  * Checked after every frame:
  *  - the port sends nothing back (a request Erlang accepted must not come
  *    back as bad_opts);
- *  - the in-flight list holds exactly the requests not yet cancelled, each
+ *  - the in-flight transfers are exactly the requests not yet cancelled, each
  *    findable by its {Pid, Ref};
  *  - a flow grant adds to the window of a bounded streaming request;
  *  - a body command ({Pid, Ref, body, eof | <<>>} with a chunk's raw bytes
@@ -61,14 +61,6 @@ static void run_frame(ei_x_buff *x) {
             evbuffer_get_length(out), term ? term : "?");
     abort();
   }
-}
-
-static size_t count_active(void) {
-  size_t n = 0;
-  for (ConnInfo *c = global.active_conns; c; c = c->next) {
-    n++;
-  }
-  return n;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
@@ -151,7 +143,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
     ei_x_free(&x);
 
-    FUZZ_ASSERT(count_active() == live_n);
+    FUZZ_ASSERT(count_conns(&global) == live_n);
     for (uint32_t i = 0; i < next_id; i++) {
       if (live[i].live) {
         ConnInfo *c = find_conn(&global, &live[i].pid, &live[i].ref);
@@ -161,8 +153,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     }
   }
 
-  while (global.active_conns) {
-    free_conn(&global, global.active_conns);
+  for (ConnInfo *c; (c = any_conn(&global)) != NULL;) {
+    free_conn(&global, c);
   }
   return 0;
 }

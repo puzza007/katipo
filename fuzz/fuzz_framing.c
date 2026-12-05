@@ -2,48 +2,51 @@
  *
  * The input picks a series of requests and cancels, encoded as
  * katipo_worker encodes them, and lays them end to end with the 4-byte
- * length prefix {packet, 4} adds. That stream is then handed to erl_input
- * in pieces of fuzzer-chosen sizes, as reads from the pipe would deliver
- * it, so a prefix or a term can be split anywhere.
+ * length prefix {packet, 4} adds. That stream is then written to a pipe
+ * in pieces of fuzzer-chosen sizes, erl_input reading each as the event
+ * loop would have it, so a prefix or a term can be split anywhere. The
+ * read buffer is made small, so frames are both handled in it, several to
+ * a read, and read into buffers of their own.
  *
  * Checked after every piece:
  *  - exactly the frames that have arrived in full have been handled: the
- *    in-flight list holds the requests among them not cancelled since;
+ *    in-flight transfers are the requests among them not cancelled since;
  *  - the port sends nothing back (every request is one Erlang accepted).
  * And at the end, nothing is left half read. */
+#define KATIPO_RBUF_SIZE 256
 #include "fuzz_common.h"
 #include "fuzz_etf.h"
+
+#include <sys/ioctl.h>
 
 #define MAX_FRAMES 16
 
 static GlobalInfo global;
+/* The pipe from "Erlang": the target writes [1], the port reads [0]. */
+static int pipe_fds[2];
 
 int LLVMFuzzerInitialize(int *argc, char ***argv) {
   (void)argc;
   (void)argv;
   global_init(&global);
-  /* No fds: the target writes the pipe's bytes straight into the input
-   * evbuffer, and reads whatever the port writes back from the output. */
-  global.from_erlang = bufferevent_socket_new(global.evbase, -1, 0);
+  FUZZ_ASSERT(pipe(pipe_fds) == 0);
+  erl_input_init(&global, pipe_fds[0]);
+  /* No fd: whatever the port writes back accumulates in the output
+   * evbuffer, where the target looks for it. */
   global.to_erlang = bufferevent_socket_new(global.evbase, -1, 0);
-  FUZZ_ASSERT(global.from_erlang != NULL && global.to_erlang != NULL);
-  /* A bufferevent freezes the end of its input buffer for its own reads;
-   * the target stands in for those. */
-  FUZZ_ASSERT(evbuffer_unfreeze(bufferevent_get_input(global.from_erlang), 0) == 0);
+  FUZZ_ASSERT(global.to_erlang != NULL);
   return 0;
 }
 
-static size_t count_active(void) {
-  size_t n = 0;
-  for (ConnInfo *c = global.active_conns; c; c = c->next) {
-    n++;
-  }
+/* Bytes written to the pipe and not yet read. */
+static int unread(void) {
+  int n = 0;
+  FUZZ_ASSERT(ioctl(pipe_fds[0], FIONREAD, &n) == 0);
   return n;
 }
 
 int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   FuzzInput in = {data, size};
-  struct evbuffer *pipe_in = bufferevent_get_input(global.from_erlang);
   struct evbuffer *out = bufferevent_get_output(global.to_erlang);
   ei_x_buff stream;
   /* Where each frame ends in the stream, and how many requests are in
@@ -98,22 +101,27 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     if (piece > (size_t)stream.index - sent) {
       piece = (size_t)stream.index - sent;
     }
-    FUZZ_ASSERT(evbuffer_add(pipe_in, stream.buff + sent, piece) == 0);
+    /* A piece is at most 512 bytes, which a pipe takes whole, and the
+     * last was read in full, so the write is never short. */
+    FUZZ_ASSERT(write(pipe_fds[1], stream.buff + sent, piece) == (ssize_t)piece);
     sent += piece;
-    erl_input(global.from_erlang, &global);
+    /* As the event loop would: erl_input stops after a few reads, and
+     * the event fires again while there is more. */
+    do {
+      erl_input(pipe_fds[0], EV_READ, &global);
+    } while (unread() > 0);
 
     while (handled < frames && frame_end[handled] <= sent) {
       handled++;
     }
-    FUZZ_ASSERT(count_active() == (handled ? live_after[handled - 1] : 0));
+    FUZZ_ASSERT(count_conns(&global) == (handled ? live_after[handled - 1] : 0));
     FUZZ_ASSERT(evbuffer_get_length(out) == 0);
   }
-  FUZZ_ASSERT(evbuffer_get_length(pipe_in) == 0);
-  FUZZ_ASSERT(global.to_get == 0);
+  FUZZ_ASSERT(global.rlen == 0 && global.fbuf == NULL);
 
   ei_x_free(&stream);
-  while (global.active_conns) {
-    free_conn(&global, global.active_conns);
+  for (ConnInfo *c; (c = any_conn(&global)) != NULL;) {
+    free_conn(&global, c);
   }
   return 0;
 }

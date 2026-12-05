@@ -189,16 +189,21 @@ one curl multi handle. `katipo_pool:stop(Name)` stops them.
 | `pipelining`            | `nothing` <br> `http1` <br> `multiplex` | `nothing`    | HTTP pipelining [CURLMOPT_PIPELINING](https://curl.se/libcurl/c/CURLMOPT_PIPELINING.html) |
 | `max_total_connections` | `non_neg_integer()`           | 0 (no limit) | [docs](https://curl.se/libcurl/c/CURLMOPT_MAX_TOTAL_CONNECTIONS.html)                     |
 | `max_concurrent_streams`| `non_neg_integer()`           | 100          | [docs](https://curl.se/libcurl/c/CURLMOPT_MAX_CONCURRENT_STREAMS.html) curl >= 7.67.0     |
-| `maxconnects`           | `non_neg_integer()`           | 0 (curl's default) | per worker, connections curl keeps, in use or idle [docs](https://curl.se/libcurl/c/CURLMOPT_MAXCONNECTS.html)    |
+| `maxconnects`           | `non_neg_integer()`           | `max_total_connections`, or 1024 (see below) | per worker, connections curl keeps, in use or idle [docs](https://curl.se/libcurl/c/CURLMOPT_MAXCONNECTS.html)    |
 | `max_host_connections`  | `non_neg_integer()`           | 0 (no limit) | per worker, connections to one host; more requests wait for one [docs](https://curl.se/libcurl/c/CURLMOPT_MAX_HOST_CONNECTIONS.html) |
 | `max_in_flight`         | `pos_integer()` \| `infinity` | `infinity`   | katipo's own: per-worker cap on in-flight requests                                             |
 
 `maxconnects` counts every connection a worker's curl holds, busy or idle,
 and closes the oldest idle one when a finished transfer takes it over the
-limit; 0 leaves curl's default, four times the transfers in flight. Size it
-above peak concurrent connections: an undersized cache defeats connection
-reuse, and the resulting churn accumulates half-closed sockets faster than
-curl's lazy reaping retires them.
+limit. Size it above peak concurrent connections: an undersized cache
+defeats connection reuse, and the resulting churn accumulates half-closed
+sockets faster than curl's lazy reaping retires them. Unset, it is
+`max_total_connections` when that is set and otherwise 1024, or half
+the port's open-file limit if that is less. 0 leaves
+curl's own default, four times the transfers in flight at the moment a
+connection is cached, which curl 7.88 and 8.5 apply as each transfer
+ends: with one transfer per request, every dip in concurrency closes
+connections the next requests open again.
 
 `max_host_connections` holds a request to a host whose connections on its
 worker are all busy until one frees up, or its `timeout_ms` runs out.

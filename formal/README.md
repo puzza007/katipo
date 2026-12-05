@@ -647,6 +647,77 @@ current-transfer check in `attempt_ended`, the abort on a timeout or on a
 cancel, the `Tref` match, and the `max_retries` bound. Liveness is
 TLC-checked only.
 
+### Frames from Erlang: any frames, any split into reads
+
+`Framing/Model.lean` transcribes `take_frames` and `erl_input` as of
+4104b2b ("perf: read frames from Erlang without a bufferevent"): `rbuf`
+and `rlen`, `fbuf` with `flen` and `fhave`, `room` capped at `INT_MAX`, the
+16 reads, the `taken` budget, the short-read return, and `EINTR`,
+`EAGAIN`, end of file and other errors. Around it, Erlang writes the
+`{packet, 4}` stream of any frames (each under 4 GB) in pieces of any
+size and may close the pipe at any time; `read` returns any count from 1
+to what is there and fits, or `EINTR`, or a spurious `EAGAIN`, or an
+error; and libevent calls `erl_input` whenever it likes, readable or not.
+`KATIPO_RBUF_SIZE` (at least 4), `INT_MAX` and the read count are
+parameters, so the fuzz target's 256-byte buffer is covered too.
+
+| theorem | says |
+|---|---|
+| `dispatched_are_frames` | what reaches `dispatch_frame` is always the first frames Erlang sent, in order, each once and whole |
+| `bytes_in_order` | the frames dispatched, then the bytes held in `rbuf` or `fbuf`, then the pipe, then what is still to be written, are exactly the stream: nothing is dispatched before all of it is read |
+| `never_holds_a_frame` | between reads and between calls the port holds less than the next frame; no whole frame waits in `rbuf` |
+| `all_dispatched` | once the pipe is empty and Erlang has written everything, every frame has been dispatched and `rbuf` and `fbuf` are empty |
+| `read_fits`, `room_never_zero` | no read asks for more than fits or than `INT_MAX`, and none asks for 0 bytes (which `read` would answer as end of file) |
+| `callback_progress` | a callback whose first read sees the data there reads some (no livelock) |
+| `drains` | with everything written, as many callbacks as there are bytes in the pipe, each a `Good` one, dispatch every frame, whatever the budget left over each time |
+| `eof_stops`, `exited_inert` | at end of file the reader exits without dispatching more, and nothing happens after |
+
+**The budget does not strand a frame.** The question was whether a
+callback that stops for its budget can leave a whole frame in `rbuf` and
+then wait for a read event that never comes, the bytes being in user
+space rather than the pipe. It cannot: `take_frames` runs after every
+read into `rbuf` and dispatches every whole frame there, and a large
+frame is dispatched the moment `fbuf` fills, so the budget only ever
+leaves bytes in the kernel (`never_holds_a_frame`, `all_dispatched`).
+While they are there stdin is readable, and the event is level-triggered
+(`EV_READ | EV_PERSIST`, no `EV_ET`, never deleted), so libevent calls
+`erl_input` again. `drains` assumes exactly that: a `Good` callback, one
+libevent makes while the pipe holds data, whose first read returns some
+of it (a non-blocking read of a readable pipe does not block, so is
+neither interrupted nor told `EAGAIN`) and none of whose reads fails. No TLA+ model was added: the Lean
+model already lets libevent call the reader at any time, and the one
+property of libevent liveness needs is that single line.
+
+The model's `#guard`s run it on a buffer of 8 bytes: a small frame, one
+too large for `rbuf`, and an empty one, read 1, 3 and then as many bytes
+at a time as fit, with an `EINTR`, a spurious `EAGAIN` and a budget of 2
+reads.
+
+### The transfer hash: any sequence of transfers
+
+`ConnIndex/Model.lean` transcribes `ref_bucket`, `hash_conn`,
+`resize_buckets`, `register_conn`, `unlink_conn` and `find_conn` as of
+bb728ae ("perf: find a transfer by hashing its ref"), and the
+`active_conns` list they replaced. A bucket's chain is a list, head
+first; a transfer is its pointer, pid and ref; `ei_cmp_refs` equality is
+`refEq` (same node and creation, id words equal once trailing zeros are
+dropped). The table is proved against any bucket function that keeps
+below the bucket count and sends `refEq` refs to one bucket (`Hash`), and
+the shipped FNV-1a `refBucket` is proved to be one.
+
+| theorem | says |
+|---|---|
+| `refEq_is_ei_cmp_refs` | `refEq` is `ei_cmp_refs`'s reading: words past the shorter `len` compared as zeros |
+| `same_bucket`, `bucket_in_range` | `ref_bucket` sends refs `ei_cmp_refs` finds equal to one bucket, whatever their `len`, and stays in range |
+| `table_is_list` | after any registrations and frees, the buckets hold exactly the old list's transfers, each once and in its own ref's bucket, and `nconns` counts them and never exceeds `nbuckets` |
+| `resize_keeps` | `resize_buckets` keeps every transfer, once, each in its ref's new bucket |
+| `lookup_sound`, `lookup_complete` | `find_conn` returns only a live transfer with that `{pid, ref}`, and finds one whenever one is live |
+| `lookup_agrees`, `shipped_lookup_agrees` | while live `{pid, ref}`s are distinct, `find_conn` answers every lookup as the list did |
+| `lookup_exact`, `lookup_none` | so it returns exactly the transfer registered with that identity and not yet freed, and nothing for one that was |
+
+`refBucket` is checked against `ref_bucket` compiled with gcc on four refs
+(`#guard`s in `ConnIndex/Statements.lean`).
+
 ## Trace validation
 
 ```sh
@@ -749,6 +820,23 @@ as separate attempts (`KatipoSpillover.tla` models it).
   restarts a pool from the same options, and `find_wpool/1` gives them only
   while the name is registered. A `url`'s resolution against `base_url` is
   `uri_string:resolve/2`'s, and an origin `uri_string:normalize/2`'s.
+
+- Frames from Erlang: `read` on the non-blocking stdin pipe returns at
+  least one byte when it has some, 0 only at end of file (or for a
+  0-byte read, which `room_never_zero` rules out), and `EAGAIN` only when
+  it has none; libevent calls an `EV_READ | EV_PERSIST` event's callback
+  again while its fd stays readable (level-triggered, as every backend
+  is without `EV_ET`); `size_t` is 64 bits, so `(size_t)len + 4` cannot
+  wrap; `dispatch_frame` and what it calls neither read stdin nor touch
+  `rbuf` or `fbuf`. Lengths are `Nat` in the model.
+
+- The transfer hash: `ei_cmp_refs` and `ei_cmp_pids` as read from
+  erl_interface 5.5.2.3 (`src/misc/ei_cmp_nc.c`), and `ei_decode_ref`
+  never giving `len` above 5; `ConnInfo` pointers of live transfers are
+  distinct; `size_t` is 64 bits; `xcalloc` exits rather than fail.
+  `lookup_agrees` needs live `{pid, ref}`s to be distinct, which Erlang's
+  fresh ref per request gives: with duplicates the table and the list
+  could each return a different one of them.
 
 If you change the worker dispatch/delivery logic or the C flow-control path,
 update the matching spec and Lean transcription and re-run everything above.

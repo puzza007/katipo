@@ -218,14 +218,14 @@ respond(_To, _Id, _Method, _CookieJar, _Opts, Response) ->
 
 %% A response's head and its body, as the caller is to have it.
 deliver(To, Id, Head = {Status, Lines, CookieJar}, Opts, Chunks) ->
-    Max = proplists:get_value(?MAX_BODY_SIZE, Opts),
-    case {too_large(iolist_size(Chunks), Max), proplists:get_value(?STREAM, Opts)} of
+    Max = opt(?MAX_BODY_SIZE, Opts),
+    case {too_large(iolist_size(Chunks), Max), opt(?STREAM, Opts)} of
         {true, _} ->
             fail(To, Id, filesize_exceeded,
                  iolist_to_binary(io_lib:format("Response body exceeds max_body_size (~b bytes)",
                                                 [Max])));
         {false, ?STREAM_TRUE} ->
-            stream(To, Id, Head, Chunks, proplists:get_value(?STREAM_WINDOW, Opts), false);
+            stream(To, Id, Head, Chunks, opt(?STREAM_WINDOW, Opts), false);
         {false, _} ->
             send(To, {ok, {Id, {Status, Lines, CookieJar, iolist_to_binary(Chunks), []}}})
     end.
@@ -240,7 +240,7 @@ deliver(To, Id, Head = {Status, Lines, CookieJar}, Opts, Chunks) ->
 %% one chunk, as curl may deliver it in any pieces.
 decode(Method, Status, Opts, Headers, Chunks)
   when Method =/= head, Status =/= 204, Status =/= 304 ->
-    case {proplists:get_value(?DECODE, Opts), codings(Headers), iolist_to_binary(Chunks)} of
+    case {opt(?DECODE, Opts), codings(Headers), iolist_to_binary(Chunks)} of
         {?DECODE_TRUE, Codings, Encoded} when Codings =/= [], Encoded =/= <<>> ->
             try lists:foldr(fun decode_coding/2, Encoded, Codings) of
                 <<>> -> {ok, []};
@@ -270,6 +270,11 @@ decode_coding(<<"deflate">>, Body) ->
     catch error:_ -> zlib:unzip(Body)
     end;
 decode_coding(Coding, _Body) -> error({unknown_coding, Coding}).
+
+%% An integer option as the port reads it: a command leaves out one at the
+%% port's default.
+opt(Key, Opts) ->
+    proplists:get_value(Key, Opts, maps:get(Key, ?PORT_DEFAULTS)).
 
 %% The header lines the port would give: the status line, then each
 %% header, with CR, LF and NUL replaced with a space, as the port does.
