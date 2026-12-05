@@ -102,7 +102,7 @@
 #define K_CURLAUTH_NTLM 103
 #define K_CURLAUTH_NEGOTIATE 104
 
-typedef struct _GlobalInfo {
+typedef struct GlobalInfo {
   struct event_base *evbase;
   struct event *timer_event;
   CURLM *multi;
@@ -123,12 +123,12 @@ typedef struct _GlobalInfo {
    * or a flow or body command, one per chunk) finds its own by its
    * {pid, ref} identity without a scan, which made many concurrent
    * streams quadratic. nbuckets is a power of two, and at least nconns. */
-  struct _ConnInfo **buckets;
+  struct ConnInfo **buckets;
   size_t nbuckets;
   size_t nconns;
 } GlobalInfo;
 
-typedef struct _ConnInfo {
+typedef struct ConnInfo {
   CURL *easy;
   char *url;
   erlang_pid *pid;
@@ -204,10 +204,10 @@ typedef struct _ConnInfo {
   double pretransfer_time;
   double redirect_time;
   double starttransfer_time;
-  struct _ConnInfo *hnext; /* GlobalInfo.buckets chain */
+  struct ConnInfo *hnext; /* GlobalInfo.buckets chain */
 } ConnInfo;
 
-typedef struct _SockInfo {
+typedef struct SockInfo {
   curl_socket_t sockfd;
   CURL *easy;
   int action;
@@ -217,7 +217,7 @@ typedef struct _SockInfo {
   GlobalInfo *global;
 } SockInfo;
 
-typedef struct _EasyOpts {
+typedef struct EasyOpts {
   long curlopt_connecttimeout_ms;
   long curlopt_followlocation;
   long curlopt_ssl_verifyhost;
@@ -256,13 +256,27 @@ typedef struct _EasyOpts {
 
 /* A request body as Erlang sent it: iodata (data, size), a file to read
  * (path), or a stream the caller sends on demand (stream, length). */
-typedef struct _ReqBody {
+typedef struct ReqBody {
   char *data;
   int size;
   char *path;
   int stream;
   curl_off_t length;
 } ReqBody;
+
+/* Error codes curl has renamed, by their current names. The old names
+ * live on only as aliases, which CURL_NO_OLDIES hides; an older curl has
+ * only the old ones. */
+#if LIBCURL_VERSION_NUM < 0x073300 /* 7.51.0 */
+#define CURLE_WEIRD_SERVER_REPLY CURLE_FTP_WEIRD_SERVER_REPLY
+#endif
+#if LIBCURL_VERSION_NUM < 0x074E00 /* 7.78.0 */
+#define CURLE_SETOPT_OPTION_SYNTAX CURLE_TELNET_OPTION_SYNTAX
+#endif
+#if LIBCURL_VERSION_NUM < 0x080B01 /* 8.11.1 */
+#define CURLE_OBSOLETE34 CURLE_HTTP_POST_ERROR
+#define CURLE_OBSOLETE41 CURLE_FUNCTION_NOT_FOUND
+#endif
 
 static const char *curl_error_code(CURLcode error) {
   switch (error) {
@@ -282,7 +296,7 @@ static const char *curl_error_code(CURLcode error) {
       return "couldnt_resolve_host";
     case CURLE_COULDNT_CONNECT:
       return "couldnt_connect";
-    case CURLE_FTP_WEIRD_SERVER_REPLY:
+    case CURLE_WEIRD_SERVER_REPLY:
       return "ftp_weird_server_reply";
     case CURLE_REMOTE_ACCESS_DENIED:
       return "remote_access_denied";
@@ -336,7 +350,7 @@ static const char *curl_error_code(CURLcode error) {
       return "obsolete32";
     case CURLE_RANGE_ERROR:
       return "range_error";
-    case CURLE_HTTP_POST_ERROR:
+    case CURLE_OBSOLETE34:
       return "http_post_error";
     case CURLE_SSL_CONNECT_ERROR:
       return "ssl_connect_error";
@@ -350,7 +364,7 @@ static const char *curl_error_code(CURLcode error) {
       return "ldap_search_failed";
     case CURLE_OBSOLETE40:
       return "obsolete40";
-    case CURLE_FUNCTION_NOT_FOUND:
+    case CURLE_OBSOLETE41:
       return "function_not_found";
     case CURLE_ABORTED_BY_CALLBACK:
       return "aborted_by_callback";
@@ -366,7 +380,7 @@ static const char *curl_error_code(CURLcode error) {
       return "too_many_redirects";
     case CURLE_UNKNOWN_OPTION:
       return "unknown_option";
-    case CURLE_TELNET_OPTION_SYNTAX:
+    case CURLE_SETOPT_OPTION_SYNTAX:
       return "telnet_option_syntax";
     case CURLE_OBSOLETE50:
       return "obsolete50";
@@ -515,7 +529,16 @@ static const char *curl_error_code(CURLcode error) {
 }
 
 static void check_multi_info(GlobalInfo *global);
-static void fail_conn(ConnInfo *conn, CURLcode code, const char *fmt, ...);
+/* Lets the compiler check fail_conn's format strings against their
+ * arguments, as it does printf's. */
+#ifdef __GNUC__
+#define KATIPO_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define KATIPO_PRINTF(fmt, args)
+#endif
+
+static void fail_conn(ConnInfo *conn, CURLcode code, const char *fmt, ...)
+    KATIPO_PRINTF(3, 4);
 static void complete_conn(GlobalInfo *global, ConnInfo *conn, CURLcode res);
 
 /* What a body command carries: a chunk of a streamed body, its end, or
