@@ -102,7 +102,7 @@
 #define K_CURLAUTH_NTLM 103
 #define K_CURLAUTH_NEGOTIATE 104
 
-typedef struct _GlobalInfo {
+typedef struct GlobalInfo {
   struct event_base *evbase;
   struct event *timer_event;
   CURLM *multi;
@@ -123,12 +123,12 @@ typedef struct _GlobalInfo {
    * or a flow or body command, one per chunk) finds its own by its
    * {pid, ref} identity without a scan, which made many concurrent
    * streams quadratic. nbuckets is a power of two, and at least nconns. */
-  struct _ConnInfo **buckets;
+  struct ConnInfo **buckets;
   size_t nbuckets;
   size_t nconns;
 } GlobalInfo;
 
-typedef struct _ConnInfo {
+typedef struct ConnInfo {
   CURL *easy;
   char *url;
   erlang_pid *pid;
@@ -204,10 +204,10 @@ typedef struct _ConnInfo {
   double pretransfer_time;
   double redirect_time;
   double starttransfer_time;
-  struct _ConnInfo *hnext; /* GlobalInfo.buckets chain */
+  struct ConnInfo *hnext; /* GlobalInfo.buckets chain */
 } ConnInfo;
 
-typedef struct _SockInfo {
+typedef struct SockInfo {
   curl_socket_t sockfd;
   CURL *easy;
   int action;
@@ -217,7 +217,7 @@ typedef struct _SockInfo {
   GlobalInfo *global;
 } SockInfo;
 
-typedef struct _EasyOpts {
+typedef struct EasyOpts {
   long curlopt_connecttimeout_ms;
   long curlopt_followlocation;
   long curlopt_ssl_verifyhost;
@@ -256,7 +256,7 @@ typedef struct _EasyOpts {
 
 /* A request body as Erlang sent it: iodata (data, size), a file to read
  * (path), or a stream the caller sends on demand (stream, length). */
-typedef struct _ReqBody {
+typedef struct ReqBody {
   char *data;
   int size;
   char *path;
