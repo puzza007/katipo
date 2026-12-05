@@ -20,6 +20,8 @@
 %% etc. macros (those are only used on the always-well-typed encode path).
 -define(RAW_GET, 0).
 -define(RAW_OPT_HTTP_AUTH, 12).
+-define(RAW_OPT_PASSWORD, 14).
+-define(RAW_OPT_SSLKEY_BLOB, 26).
 -define(RAW_AUTH_NTLM, 103).
 -define(RAW_AUTH_NEGOTIATE, 104).
 
@@ -230,6 +232,7 @@ groups() ->
        request_header_non_utf8_name,
        request_header_invalid,
        path_opts_not_text,
+       string_opts_nul,
        int_opts_out_of_range,
        bad_opts_names_everything,
        body_frame_shares_large_body,
@@ -249,7 +252,8 @@ groups() ->
        unknown_int_opt_ignored,
        unknown_binary_opt_ignored,
        http_auth_ntlm_accepted,
-       http_auth_negotiate_accepted]},
+       http_auth_negotiate_accepted,
+       malformed_nul_in_strings]},
      {digest, [],
       [basic_authorised,
        basic_authorised_userpwd,
@@ -1212,6 +1216,27 @@ raw_probe(Opts) ->
     {ok, {error, {{Self, Ref}, {Code, _Msg, _Metrics}}}} = Result,
     Code.
 
+%% The port refuses a string with a NUL, at which curl would end it, as
+%% katipo_req does before it: the url, a header, a cookie, a file body's
+%% path and a string option. A key blob is bytes, not a string.
+malformed_nul_in_strings(_Config) ->
+    Nul = <<"a", 0, "b">>,
+    Url = <<"http://127.0.0.1:1/">>,
+    [begin
+         Port = open_raw_port(),
+         Self = self(),
+         Ref = make_ref(),
+         ok = raw_send(Port, {Self, Ref, ?RAW_GET, U, Hs, Cs, Body, Opts}),
+         Expected = bad_opts_response(Self, Ref),
+         Expected = raw_recv(Port, 5000),
+         close_raw_port(Port)
+     end || {U, Hs, Cs, Body, Opts} <- [{<<Url/binary, Nul/binary>>, [], [], <<>>, []},
+                                        {Url, [<<"X-A: ", Nul/binary>>], [], <<>>, []},
+                                        {Url, [], [Nul], <<>>, []},
+                                        {Url, [], [], {file, Nul}, []},
+                                        {Url, [], [], <<>>, [{?RAW_OPT_PASSWORD, Nul}]}]],
+    true = raw_probe([{?RAW_OPT_SSLKEY_BLOB, Nul}]) =/= bad_opts.
+
 unknown_int_opt_ignored(_Config) ->
     Code = raw_probe([{9999, 42}]),
     true = Code =/= bad_opts.
@@ -1525,6 +1550,23 @@ path_opts_not_text(_) ->
                   "/certs/a.pem\0junk", <<"/certs/a.pem", 0, "junk">>]],
     ok = katipo:check_opts(#{capath => [<<"/certs/"/utf8>>, "\x{e9}.pem"]}),
     ok.
+
+%% The C port hands curl each string as a C string, which a NUL would end:
+%% the url would name another resource, a password would be cut short. A
+%% NUL in any of them, or in a cookie, is bad_opts, as in a path option.
+string_opts_nul(_) ->
+    Nul = <<"a", 0, "b">>,
+    Opts = [url, username, password, proxy, interface, keypasswd, userpwd] ++
+        [doh_url || katipo:doh_url_available()],
+    [{error, #{code := bad_opts}} = katipo:check_opts(#{Opt => Nul}) || Opt <- Opts],
+    {error, #{code := bad_opts}} = katipo:check_opts(#{cookiejar => [<<"c">>, Nul]}),
+    {ok, Server, Port} = katipo_script_server:start([]),
+    Url = katipo_script_server:url(Port),
+    {error, #{code := bad_opts}} = katipo:get(?POOL, <<Url/binary, "echo", 0, "/rest">>),
+    {error, #{code := bad_opts}} =
+        katipo:get(?POOL, Url, #{username => <<"user">>, password => <<"pa", 0, "ss">>}),
+    receive {script_request, Server, _, _} -> ct:fail(sent) after 100 -> ok end,
+    ok = katipo_script_server:stop(Server).
 
 sslversion(Config) ->
     CACert = ?config(cacert_file, Config),

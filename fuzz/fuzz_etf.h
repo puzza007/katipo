@@ -88,12 +88,27 @@ static void encode_bin(ei_x_buff *x, FuzzInput *in) {
   FUZZ_ASSERT(ei_x_encode_binary(x, bytes, (int)len) == 0);
 }
 
-static void encode_bin_list(ei_x_buff *x, FuzzInput *in) {
+/* A string: the url, a header, a cookie or a string option, none of
+ * which katipo_req lets hold a NUL. Each NUL the fuzzer picks becomes a
+ * 1. */
+static void encode_str(ei_x_buff *x, FuzzInput *in) {
+  const uint8_t *bytes;
+  uint8_t str[MAX_STR];
+  size_t len = fi_bytes(in, MAX_STR, &bytes);
+
+  for (size_t i = 0; i < len; i++) {
+    str[i] = bytes[i] ? bytes[i] : 1;
+  }
+  FUZZ_ASSERT(ei_x_encode_binary(x, str, (int)len) == 0);
+}
+
+static void encode_list(ei_x_buff *x, FuzzInput *in,
+                        void (*encode)(ei_x_buff *, FuzzInput *)) {
   int n = fi_u8(in) % (MAX_LIST + 1);
   if (n > 0) {
     FUZZ_ASSERT(ei_x_encode_list_header(x, n) == 0);
     for (int i = 0; i < n; i++) {
-      encode_bin(x, in);
+      encode(x, in);
     }
   }
   FUZZ_ASSERT(ei_x_encode_empty_list(x) == 0);
@@ -101,33 +116,33 @@ static void encode_bin_list(ei_x_buff *x, FuzzInput *in) {
 
 /* {Id, Value} for each option, in katipo_worker's order. */
 enum { INT_POS, INT_BOOL, INT_VERIFYHOST, INT_GE_M1, INT_AUTH, INT_HTTPVER,
-       INT_SSLVER, INT_WINDOW, BIN_OR_UNDEF };
+       INT_SSLVER, INT_WINDOW, STR_OR_UNDEF, BIN_OR_UNDEF };
 
 static const struct { long id; int kind; } opts[] = {
   {K_CURLOPT_CONNECTTIMEOUT_MS, INT_POS},
   {K_CURLOPT_FOLLOWLOCATION, INT_BOOL},
   {K_CURLOPT_SSL_VERIFYHOST, INT_VERIFYHOST},
   {K_CURLOPT_SSL_VERIFYPEER, INT_BOOL},
-  {K_CURLOPT_CAPATH, BIN_OR_UNDEF},
-  {K_CURLOPT_CACERT, BIN_OR_UNDEF},
+  {K_CURLOPT_CAPATH, STR_OR_UNDEF},
+  {K_CURLOPT_CACERT, STR_OR_UNDEF},
   {K_CURLOPT_TIMEOUT_MS, INT_POS},
   {K_CURLOPT_MAXREDIRS, INT_GE_M1},
   {K_CURLOPT_HTTP_AUTH, INT_AUTH},
-  {K_CURLOPT_USERNAME, BIN_OR_UNDEF},
-  {K_CURLOPT_PASSWORD, BIN_OR_UNDEF},
-  {K_CURLOPT_PROXY, BIN_OR_UNDEF},
+  {K_CURLOPT_USERNAME, STR_OR_UNDEF},
+  {K_CURLOPT_PASSWORD, STR_OR_UNDEF},
+  {K_CURLOPT_PROXY, STR_OR_UNDEF},
   {K_CURLOPT_TCP_FASTOPEN, INT_BOOL},
-  {K_CURLOPT_INTERFACE, BIN_OR_UNDEF},
-  {K_CURLOPT_UNIX_SOCKET_PATH, BIN_OR_UNDEF},
-  {K_CURLOPT_DOH_URL, BIN_OR_UNDEF},
+  {K_CURLOPT_INTERFACE, STR_OR_UNDEF},
+  {K_CURLOPT_UNIX_SOCKET_PATH, STR_OR_UNDEF},
+  {K_CURLOPT_DOH_URL, STR_OR_UNDEF},
   {K_CURLOPT_HTTP_VERSION, INT_HTTPVER},
   {K_CURLOPT_SSLVERSION, INT_SSLVER},
   {K_CURLOPT_VERBOSE, INT_BOOL},
-  {K_CURLOPT_SSLCERT, BIN_OR_UNDEF},
-  {K_CURLOPT_SSLKEY, BIN_OR_UNDEF},
+  {K_CURLOPT_SSLCERT, STR_OR_UNDEF},
+  {K_CURLOPT_SSLKEY, STR_OR_UNDEF},
   {K_CURLOPT_SSLKEY_BLOB, BIN_OR_UNDEF},
-  {K_CURLOPT_KEYPASSWD, BIN_OR_UNDEF},
-  {K_CURLOPT_USERPWD, BIN_OR_UNDEF},
+  {K_CURLOPT_KEYPASSWD, STR_OR_UNDEF},
+  {K_CURLOPT_USERPWD, STR_OR_UNDEF},
   {K_CURLOPT_DNS_CACHE_TIMEOUT, INT_GE_M1},
   {K_CURLOPT_CA_CACHE_TIMEOUT, INT_GE_M1},
   {K_CURLOPT_PIPEWAIT, INT_BOOL},
@@ -184,11 +199,14 @@ static long encode_opts(ei_x_buff *x, FuzzInput *in) {
         window = w > LONG_MAX ? -2 : (long)w;
       }
       break;
+    case STR_OR_UNDEF:
     case BIN_OR_UNDEF:
-      if (pick & 1) {
-        encode_bin(x, in);
-      } else {
+      if (!(pick & 1)) {
         FUZZ_ASSERT(ei_x_encode_atom(x, "undefined") == 0);
+      } else if (opts[i].kind == STR_OR_UNDEF) {
+        encode_str(x, in);
+      } else {
+        encode_bin(x, in);
       }
       break;
     }
@@ -206,15 +224,15 @@ static long encode_request(ei_x_buff *x, FuzzInput *in, erlang_pid *pid,
   FUZZ_ASSERT(ei_x_encode_pid(x, pid) == 0);
   FUZZ_ASSERT(ei_x_encode_ref(x, ref) == 0);
   encode_int(x, 0, fi_u8(in) % 7);
-  encode_bin(x, in);
-  encode_bin_list(x, in);
-  encode_bin_list(x, in);
+  encode_str(x, in);
+  encode_list(x, in, encode_str);
+  encode_list(x, in, encode_str);
   switch (fi_u8(in) % 3) {
   case 0:
     encode_bin(x, in);
     break;
   case 1:
-    encode_bin_list(x, in); /* an iolist body */
+    encode_list(x, in, encode_bin); /* an iolist body */
     break;
   default:
     /* {stream, Length}: -1, or a length up to 2^63-1, encoded as

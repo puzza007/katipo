@@ -1658,6 +1658,13 @@ static void send_parse_error_to_erlang(GlobalInfo *global,
   ei_x_free(&result);
 }
 
+/* Whether a string decoded from Erlang holds a NUL, at which curl, given
+ * it as a C string, would end it. katipo_req rejects such a string as
+ * bad_opts; this is the port's own check. */
+static int has_nul(const char *str, int size) {
+  return memchr(str, '\0', (size_t)size) != NULL;
+}
+
 static int parse_slist(char *buf, int *index, struct curl_slist **out) {
   int num_items;
   int erl_type;
@@ -1673,7 +1680,7 @@ static int parse_slist(char *buf, int *index, struct curl_slist **out) {
       return -1;
     }
     char *item = (char *)malloc(size + 1);
-    if (ei_decode_binary(buf, index, item, &sizel)) {
+    if (ei_decode_binary(buf, index, item, &sizel) || has_nul(item, size)) {
       free(item);
       return -1;
     }
@@ -1721,7 +1728,8 @@ static int parse_body(char *buf, int *index, ReqBody *body) {
       return -1;
     }
     body->path = (char *)malloc(size + 1);
-    if (body->path == NULL || ei_decode_binary(buf, index, body->path, &len)) {
+    if (body->path == NULL || ei_decode_binary(buf, index, body->path, &len) ||
+        has_nul(body->path, size)) {
       free(body->path);
       body->path = NULL;
       return -1;
@@ -1848,7 +1856,8 @@ static int parse_eopts(char *buf, int *index, EasyOpts *eopts) {
       break;
     case ERL_BINARY_EXT:
       eopt_binary = (char *)malloc(size + 1);
-      if (ei_decode_binary(buf, index, eopt_binary, &sizel)) {
+      if (ei_decode_binary(buf, index, eopt_binary, &sizel) ||
+          (eopt != K_CURLOPT_SSLKEY_BLOB && has_nul(eopt_binary, size))) {
         free(eopt_binary);
         return -1;
       }
@@ -2040,7 +2049,7 @@ static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
   if (url == NULL) {
     goto cleanup;
   }
-  if (ei_decode_binary(buf, &index, url, &sizel)) {
+  if (ei_decode_binary(buf, &index, url, &sizel) || has_nul(url, size)) {
     goto cleanup;
   }
   url[size] = '\0';

@@ -331,8 +331,8 @@ error_map(Code, Message) when is_atom(Code) ->
     BinaryMessage = unicode:characters_to_binary(Chars),
     error_map(Code, BinaryMessage).
 
-opt(url, Url, {Req, Errors}) when is_binary(Url) ->
-    {Req#req{url = Url}, Errors};
+opt(url, Url, Acc) when is_binary(Url) ->
+    string_opt(url, #req.url, Url, Acc);
 opt(method, Method, {Req, Errors}) when is_atom(Method) ->
     case lists:member(Method, ?METHODS) of
         true ->
@@ -346,7 +346,7 @@ opt(headers, Headers, {Req, Errors}) when is_list(Headers) ->
         {error, N} -> {Req, [{headers, {invalid_header, N}} | Errors]}
     end;
 opt(cookiejar, CookieJar, {Req, Errors}) when is_list(CookieJar) ->
-    case lists:all(fun erlang:is_binary/1, CookieJar) of
+    case lists:all(fun cookie/1, CookieJar) of
         true ->
             {Req#req{cookiejar = CookieJar}, Errors};
         false ->
@@ -389,22 +389,22 @@ opt(http_auth, ntlm, {Req, Errors}) ->
     {Req#req{http_auth = ?CURLAUTH_NTLM}, Errors};
 opt(http_auth, negotiate, {Req, Errors}) ->
     {Req#req{http_auth = ?CURLAUTH_NEGOTIATE}, Errors};
-opt(username, Username, {Req, Errors}) when is_binary(Username) ->
-    {Req#req{username = Username}, Errors};
-opt(password, Password, {Req, Errors}) when is_binary(Password) ->
-    {Req#req{password = Password}, Errors};
-opt(proxy, Proxy, {Req, Errors}) when is_binary(Proxy) ->
-    {Req#req{proxy = Proxy}, Errors};
+opt(username, Username, Acc) when is_binary(Username) ->
+    string_opt(username, #req.username, Username, Acc);
+opt(password, Password, Acc) when is_binary(Password) ->
+    string_opt(password, #req.password, Password, Acc);
+opt(proxy, Proxy, Acc) when is_binary(Proxy) ->
+    string_opt(proxy, #req.proxy, Proxy, Acc);
 opt(tcp_fastopen, true, {Req, Errors}) when ?TCP_FASTOPEN_AVAILABLE ->
     {Req#req{tcp_fastopen = ?TCP_FASTOPEN_TRUE}, Errors};
 opt(tcp_fastopen, false, {Req, Errors}) when ?TCP_FASTOPEN_AVAILABLE ->
     {Req#req{tcp_fastopen = ?TCP_FASTOPEN_FALSE}, Errors};
-opt(interface, Interface, {Req, Errors}) when is_binary(Interface) ->
-    {Req#req{interface = Interface}, Errors};
+opt(interface, Interface, Acc) when is_binary(Interface) ->
+    string_opt(interface, #req.interface, Interface, Acc);
 opt(unix_socket_path, UnixSocketPath, Acc) when ?UNIX_SOCKET_PATH_AVAILABLE ->
     path_opt(unix_socket_path, #req.unix_socket_path, UnixSocketPath, Acc);
-opt(doh_url, DOHURL, {Req, Errors}) when ?DOH_URL_AVAILABLE andalso is_binary(DOHURL) ->
-    {Req#req{doh_url = DOHURL}, Errors};
+opt(doh_url, DOHURL, Acc) when ?DOH_URL_AVAILABLE andalso is_binary(DOHURL) ->
+    string_opt(doh_url, #req.doh_url, DOHURL, Acc);
 opt(http_version, curl_http_version_none, {Req, Errors}) ->
     {Req#req{http_version = ?CURL_HTTP_VERSION_NONE}, Errors};
 opt(http_version, curl_http_version_1_0, {Req, Errors}) ->
@@ -442,10 +442,10 @@ opt(sslkey, Key, Acc) ->
 opt(sslkey_blob, Key, {Req, Errors})
   when ?SSLKEY_BLOB_AVAILABLE andalso is_binary(Key) ->
     {Req#req{sslkey_blob = Key}, Errors};
-opt(keypasswd, Pass, {Req, Errors}) when is_binary(Pass) ->
-    {Req#req{keypasswd = Pass}, Errors};
-opt(userpwd, UserPwd, {Req, Errors}) when is_binary(UserPwd) ->
-    {Req#req{userpwd = UserPwd}, Errors};
+opt(keypasswd, Pass, Acc) when is_binary(Pass) ->
+    string_opt(keypasswd, #req.keypasswd, Pass, Acc);
+opt(userpwd, UserPwd, Acc) when is_binary(UserPwd) ->
+    string_opt(userpwd, #req.userpwd, UserPwd, Acc);
 opt(dns_cache_timeout, Secs, {Req, Errors}) when ?IS_INT_OPT(Secs, -1) ->
     {Req#req{dns_cache_timeout = Secs}, Errors};
 opt(low_speed_limit, Bytes, {Req, Errors}) when ?IS_INT_OPT(Bytes, 1) ->
@@ -482,9 +482,23 @@ opt(reply_to, Pid, {Req, Errors}) when is_pid(Pid) ->
 opt(K, V, {Req, Errors}) ->
     {Req, [{K, V} | Errors]}.
 
+%% A cookie jar holds the cookies a response gave, each a line the C port
+%% hands back to curl as a C string.
+cookie(Line) ->
+    is_binary(Line) andalso without_nul(Line) =/= error.
+
+%% A string option, stored in the #req field at Pos. The C port hands it
+%% to curl as a C string, which a NUL would end, so that curl would use
+%% only what is before it: a URL other than the one given, a password cut
+%% short.
+string_opt(Key, Pos, Bin, Acc) ->
+    checked_opt(Key, Pos, Bin, without_nul(Bin), Acc).
+
 %% A path option: stored as a binary in the #req field at Pos.
-path_opt(Key, Pos, Path, {Req, Errors}) ->
-    case path_to_binary(Path) of
-        {ok, Bin} -> {setelement(Pos, Req, Bin), Errors};
-        error -> {Req, [{Key, Path} | Errors]}
-    end.
+path_opt(Key, Pos, Path, Acc) ->
+    checked_opt(Key, Pos, Path, path_to_binary(Path), Acc).
+
+checked_opt(_Key, Pos, _Value, {ok, Bin}, {Req, Errors}) ->
+    {setelement(Pos, Req, Bin), Errors};
+checked_opt(Key, _Pos, Value, error, {Req, Errors}) ->
+    {Req, [{Key, Value} | Errors]}.

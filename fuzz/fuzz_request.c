@@ -110,7 +110,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
         if (what == 0) {
           FUZZ_ASSERT(ei_x_encode_atom(&x, "eof") == 0);
         } else if (what == 1) {
-          encode_bin_list(&x, &in);
+          encode_list(&x, &in, encode_bin);
         } else {
           const uint8_t *raw;
           size_t raw_len = fi_bytes(&in, 256, &raw);

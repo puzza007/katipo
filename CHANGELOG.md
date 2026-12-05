@@ -150,6 +150,12 @@ All notable changes to this project are documented here. This project follows
   whole request (header injection, request smuggling). One with a NUL
   was cut short there. Either is now `bad_opts`, naming the header's
   position.
+- A NUL byte in the `url`, a cookie in the `cookiejar`, or the
+  `username`, `password`, `userpwd`, `keypasswd`, `proxy`, `interface` or
+  `doh_url` option now fails with `bad_opts`, as one in a path option
+  does. Before, curl quietly used only the part before it, so
+  `<<"http://h/a", 0, "/b">>` requested `/a`, and a password was sent cut
+  short. The C port refuses such a string too.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a
