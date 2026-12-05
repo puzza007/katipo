@@ -162,6 +162,12 @@ All notable changes to this project are documented here. This project follows
   of the worker, so anything holding one could do it. The worker now logs
   such a message (at warning, only its outline) and drops it, and answers an
   unknown call `{error, unknown_call}`.
+- An invalid `password`, `userpwd`, `keypasswd`, `sslkey_blob`, `url`,
+  `proxy` or `doh_url` (each of which may hold a user and password, or a
+  token in its query) or `cookiejar` is now named in
+  `bad_opts` as `{Option, invalid}`, without its value, as headers
+  already were: such errors are usually logged, and a string given where
+  a binary is wanted is an easy mistake to make with a password.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

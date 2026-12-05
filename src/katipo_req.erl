@@ -69,7 +69,18 @@ req_errors(Opts, Mode, Url) ->
     {Req0, Errors} = process_opts(Opts, Mode),
     Req = retry_method(Req0),
     Invalid = [K || {K, _} <- Errors],
-    {Req, Errors ++ cross_field_errors(Req, Url, Invalid) ++ stream_body_error(Req, Mode)}.
+    {Req, [unshown(E) || E <- Errors] ++ cross_field_errors(Req, Url, Invalid) ++
+         stream_body_error(Req, Mode)}.
+
+%% An invalid option that may hold a secret -- a credential, a key, its
+%% passphrase, a URL's user and password or query, a session's cookies --
+%% is named without its value: the error is usually logged.
+unshown({K, _}) when K =:= password; K =:= userpwd; K =:= keypasswd;
+                     K =:= sslkey_blob; K =:= proxy; K =:= cookiejar;
+                     K =:= url; K =:= doh_url ->
+    {K, invalid};
+unshown(Error) ->
+    Error.
 
 cross_field_errors(Req, Url, Invalid) ->
     url_error(Req, Url, Invalid) ++ head_body_error(Req) ++

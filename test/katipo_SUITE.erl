@@ -233,6 +233,7 @@ groups() ->
        request_header_invalid,
        path_opts_not_text,
        string_opts_nul,
+       secrets_not_shown,
        int_opts_out_of_range,
        bad_opts_names_everything,
        body_frame_shares_large_body,
@@ -836,7 +837,8 @@ cookies_bad_cookie_jar(_) ->
     %% URL doesn't matter - request fails during option validation
     Url = <<"https://localhost/cookies/delete?cname">>,
     CookieJar = ["has to be a binary"],
-    Message = <<"[{cookiejar,[\"has to be a binary\"]}]">>,
+    %% Named without its value, as cookies may hold a session.
+    Message = <<"[{cookiejar,invalid}]">>,
     {error, #{code := bad_opts, message := Message}} =
         katipo:get(?POOL, Url, #{cookiejar => CookieJar}).
 
@@ -1533,7 +1535,7 @@ bad_opts_names_everything(_) ->
     {error, #{message := <<"[{body,{invalid_body,not_a_form}}]">>}} =
         katipo:check_opts(#{method => post, body => [{<<"a">>, <<"b">>}, foo]}, sync),
     %% A rule is not broken by an option that is itself invalid.
-    {error, #{message := <<"[{url,\"http://x\"}]">>}} =
+    {error, #{message := <<"[{url,invalid}]">>}} =
         katipo:req(?POOL, #{url => "http://x"}),
     {error, #{message := <<"[{stream,yes}]">>}} =
         katipo:check_opts(#{stream => yes, stream_window => 8}, async),
@@ -1567,6 +1569,31 @@ string_opts_nul(_) ->
         katipo:get(?POOL, Url, #{username => <<"user">>, password => <<"pa", 0, "ss">>}),
     receive {script_request, Server, _, _} -> ct:fail(sent) after 100 -> ok end,
     ok = katipo_script_server:stop(Server).
+
+%% An invalid option that may hold a secret is named without its value,
+%% by check_opts/2, by a request and by a pool given it as a default: the
+%% error is usually logged.
+secrets_not_shown(_) ->
+    Secret = "hunter2",
+    Opts = #{password => Secret, userpwd => "bob:" ++ Secret, keypasswd => Secret,
+             sslkey_blob => Secret, proxy => "http://bob:" ++ Secret ++ "@proxy",
+             cookiejar => [Secret]},
+    {error, #{code := bad_opts, message := Checked}} = katipo:check_opts(Opts),
+    {error, #{code := bad_opts, message := Sent}} =
+        katipo:get(?POOL, <<"http://192.0.2.1">>, Opts),
+    {error, #{code := bad_opts, message := Default}} =
+        katipo_pool:start(secrets_not_shown, 1, [{defaults, Opts}]),
+    {error, #{code := bad_opts, message := Nul}} =
+        katipo:check_opts(#{password => <<"hunter2", 0>>}),
+    {error, #{code := bad_opts, message := <<"[{url,invalid}]">> = Url}} =
+        katipo:get(?POOL, <<"http://bob:hunter2@h/a", 0, "b">>),
+    {error, #{code := bad_opts, message := <<"[{doh_url,invalid}]">> = Doh}} =
+        katipo:check_opts(#{doh_url => "https://bob:hunter2@doh/"}),
+    [nomatch = binary:match(M, <<"hunter2">>) || M <- [Checked, Sent, Default, Nul, Url, Doh]],
+    {ok, Tokens, _} = erl_scan:string(binary_to_list(Checked) ++ "."),
+    {ok, Named} = erl_parse:parse_term(Tokens),
+    [] = Named -- [{K, invalid} || K <- maps:keys(Opts)],
+    <<"[{password,invalid}]">> = Nul.
 
 sslversion(Config) ->
     CACert = ?config(cacert_file, Config),
