@@ -330,3 +330,109 @@ jobs:
         run: |
           cd test/http3-httpbin
           docker compose down
+
+  static-analysis-c:
+    # The C port parses everything Erlang and the servers send it, so it is
+    # held to more than the build's -Wall -Wextra: stricter warnings from
+    # two compilers, two static analyzers, and the fuzz targets' saved
+    # inputs replayed under UBSan and Valgrind. Pinned to 24.04 for its
+    # gcc-14 and clang-18 packages.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    name: C static analysis
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # Only for ei.h, libei.a and the erts headers; nothing runs on it.
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-14 clang-18 clang-tools-18 valgrind \
+            libcurl4-openssl-dev libevent-dev pkg-config
+          # devscripts only for hardening-check; its recommends are a mail
+          # server and the rest of a Debian packaging toolchain.
+          sudo apt-get install -y --no-install-recommends devscripts
+
+      # The compiles below go through c_src/Makefile, so they see the
+      # shipped build's include paths and hardening flags. CFLAGS from the
+      # environment replaces only its default -O3 and warnings; the
+      # Makefile's own += lines still apply.
+      - name: Compile with strict warnings, with gcc and clang
+        # CURL_NO_OLDIES hides the names curl keeps only for compatibility,
+        # so using one fails here rather than when curl drops it.
+        env:
+          CFLAGS: >-
+            -std=c99 -O2 -Werror -Wall -Wextra -Wpedantic -Wshadow -Wcast-qual
+            -Wformat=2 -Wnull-dereference -Wdouble-promotion
+            -Wimplicit-fallthrough -Wstrict-prototypes -Wmissing-prototypes
+            -Wvla -Wundef -Wwrite-strings -Wpointer-arith -DCURL_NO_OLDIES
+        run: |
+          for cc in gcc-14 clang-18; do
+            make -C c_src clean
+            make -C c_src CC="$cc"
+          done
+
+      - name: Analyze with gcc -fanalyzer
+        # At -O0 the analyzer sees each allocation and its check before the
+        # optimiser merges them away; at -O2 it misses an unchecked one.
+        # It gives up on some long functions as too complex, which says
+        # nothing about them, so that warning is off.
+        env:
+          CFLAGS: -std=c99 -O0 -fanalyzer -Wno-analyzer-too-complex -Werror
+        run: |
+          make -C c_src clean
+          make -C c_src CC=gcc-14
+
+      - name: Analyze with the clang static analyzer
+        run: |
+          make -C c_src clean
+          scan-build-18 --status-bugs --use-cc=clang-18 \
+            -enable-checker alpha.security,alpha.unix,nullability,optin.portability,security \
+            make -C c_src
+
+      # fuzz/regression holds each target's corpus, minimised with
+      # libFuzzer's -merge=1 (fuzz/README.md). The loops go over the
+      # targets rather than fuzz/regression/*/, so a target with no corpus
+      # fails (replay exits 1 on a missing path) rather than being skipped.
+      - name: Replay the fuzz corpora under ASan and UBSan
+        # Only undefined behaviour: -fsanitize=integer and
+        # implicit-conversion also flag unsigned wraparound and narrowing
+        # conversions, which C defines and code often means, as a hash does.
+        run: |
+          CC=clang-18 EXTRA_CFLAGS="-fsanitize=address,undefined,local-bounds -fno-sanitize-recover=all -fno-omit-frame-pointer" \
+            fuzz/build.sh replay
+          for f in fuzz/fuzz_*.c; do
+            t=$(basename "$f" .c)
+            fuzz/out/replay/"$t" fuzz/regression/"$t"
+          done
+
+      - name: Replay the fuzz corpora under Valgrind
+        # Uninitialised reads, which neither sanitizer looks for, in a
+        # build with no sanitizer of its own.
+        run: |
+          CC=gcc-14 fuzz/build.sh replay
+          for f in fuzz/fuzz_*.c; do
+            t=$(basename "$f" .c)
+            valgrind -q --error-exitcode=99 --leak-check=full \
+              --errors-for-leak-kinds=definite,indirect \
+              fuzz/out/replay/"$t" fuzz/regression/"$t"
+          done
+
+      - name: Check the shipped build's hardening
+        # Ubuntu's gcc and clang harden by default, so the port would pass
+        # here whatever c_src/Makefile asked for. CC turns those defaults
+        # off, as on a compiler without them (Debian's gcc, say); the
+        # Makefile's flags come after CC's and must turn them back on.
+        # Control flow protection is not checked: the static libei.a has no
+        # IBT note, so the linker drops it.
+        run: |
+          for cc in gcc clang-18; do
+            make -C c_src clean
+            make -C c_src CC="$cc -fno-stack-protector -U_FORTIFY_SOURCE -no-pie -Wl,-z,norelro,-z,lazy"
+            hardening-check --nocfprotection priv/katipo
+          done
