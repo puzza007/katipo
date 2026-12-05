@@ -41,7 +41,7 @@ the start with `bad_opts` naming it.
                    supervisor:startchild_ret() | {error, katipo:error()}.
 start(PoolName, PoolSize, WorkerOpts)
   when is_atom(PoolName) andalso
-       is_integer(PoolSize) andalso
+       is_integer(PoolSize) andalso PoolSize > 0 andalso
        is_list(WorkerOpts) ->
     %% max_in_flight is enforced Erlang-side by the worker; everything else
     %% is a curl-multi argument for the C port. Validate and split it here,

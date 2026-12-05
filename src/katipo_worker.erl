@@ -88,9 +88,14 @@ handle_call(katipo_defaults, _From, State = #state{defaults = Defaults}) ->
 %% offers the request to the remaining workers. A request given another
 %% pool generation's defaults -- read as this pool replaced one of the same
 %% name, or before it had any -- is refused with `stale'.
+%% Any other call is answered {error, unknown_call}: crashing on it would
+%% fail every request in flight here.
 handle_call(Msg, From, State = #state{gen = Gen}) ->
     case {req_gen(Msg), at_capacity(State)} of
-        {ReqGen, _} when ReqGen =/= Gen ->
+        {error, _} ->
+            unexpected("call", Msg),
+            {reply, {error, unknown_call}, State};
+        {{ok, ReqGen}, _} when ReqGen =/= Gen ->
             ?TRACE({stale, Msg}),
             {reply, stale, State};
         {_, true} ->
@@ -100,8 +105,9 @@ handle_call(Msg, From, State = #state{gen = Gen}) ->
             admit_call(Msg, From, State)
     end.
 
-req_gen(#req{gen = Gen}) -> Gen;
-req_gen({async_req, _ReplyTo, #req{gen = Gen}, _Obs, _Deadline}) -> Gen.
+req_gen(#req{gen = Gen}) -> {ok, Gen};
+req_gen({async_req, _ReplyTo, #req{gen = Gen}, _Obs, _Deadline}) -> {ok, Gen};
+req_gen(_Msg) -> error.
 
 admit_call(Req = #req{}, From, State = #state{port = Port}) ->
     true = write(Port, command(From, Req)),
@@ -175,8 +181,14 @@ decoded(#req{decode = ?DECODE_TRUE, method = Method}) -> Method =/= ?HEAD;
 decoded(#req{}) -> false.
 
 handle_cast(Msg, State) ->
-    logger:error("Unexpected cast: ~p", [Msg]),
+    unexpected("cast", Msg),
     {noreply, State}.
+
+%% Log a message the worker has no use for, and carry on. Only its outline
+%% is printed, to a depth that leaves out what is in a binary: it may be
+%% large, or a request whose url and headers hold credentials.
+unexpected(Kind, Msg) ->
+    logger:warning("katipo worker ~p ignored an unexpected ~s: ~0P", [self(), Kind, Msg, 3]).
 
 %% One decoded message from the C port, for the transfer it names.
 %% Terminal messages ({ok, ...}, {error, ...}, {done, ...}) end the
@@ -421,7 +433,13 @@ handle_info({send_body, Ref, Data}, State) ->
     relay(Ref, body, Data, State);
 handle_info({'EXIT', Port, Reason}, State = #state{port = Port}) ->
     logger:error("Port ~p died with reason: ~p", [Port, Reason]),
-    {stop, port_died, State}.
+    {stop, port_died, State};
+%% Anything else is dropped. A request's Ref is an alias of this process,
+%% so whoever holds one can send it anything, and crashing on that would
+%% fail every request in flight here.
+handle_info(Msg, State) ->
+    unexpected("message", Msg),
+    {noreply, State}.
 
 terminate(_Reason, #state{port = Port, reqs = Reqs}) ->
     %% The worker is going away (typically because its port died) with

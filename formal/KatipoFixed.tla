@@ -144,9 +144,15 @@ ReplyExpired(r) ==
 
 (* ----------------------------- caller ----------------------------------*)
 
-\* katipo:async_req -> wpool:call(..., random_worker, infinity). To a live
+\* katipo:async_req -> wpool:call(..., random_worker, Bound). To a live
 \* worker the call is enqueued; to a dead/restarting name gen_server:call
-\* exits noproc at once and async_req returns {error, worker_died}.
+\* exits noproc at once, before anything is sent. katipo:pool_call/2 then
+\* offers the request to every worker registered by then (spillover); with
+\* none, async_req returns {error, worker_died}. One worker is modeled, so
+\* a noproc attempt that a restarted incarnation then takes is the
+\* SendAsync below taken after WorkerRestart: the failed attempt changed
+\* nothing, and the spillover attempt stamps its own deadline. Spillover
+\* across several workers is not modeled here.
 SendAsync(r) ==
   /\ r \notin sent
   /\ sent' = sent \cup {r}

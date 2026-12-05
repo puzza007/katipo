@@ -304,7 +304,9 @@ katipo or curl adds, and the whole body, read from its file or collected from
 What a stub pool's handler answers (`t:stub/0`): a response, whose
 `headers` and `body` default to none, or an error, whose message defaults
 to empty. A streamed request (`stream => true`) gets each element of a
-list `body` as a chunk of its own.
+list `body` as a chunk of its own. A `body` in a content coding its
+`content-encoding` names is decoded, as curl would decode it, and given
+as one chunk.
 """.
 -type stub_response() :: #{status := 100..599, headers => headers(), body => iodata()} |
                          {error, error_code()} |

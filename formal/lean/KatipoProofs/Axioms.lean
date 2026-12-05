@@ -7,6 +7,7 @@ import KatipoProofs.Upload.Statements
 import KatipoProofs.Retry.Statements
 import KatipoProofs.Limit.Statements
 import KatipoProofs.Defaults.Statements
+import KatipoProofs.Spillover.Statements
 
 /-!
 # Axiom pins
@@ -245,3 +246,24 @@ open KatipoProofs
 
 /-- info: 'KatipoProofs.Defaults.Statements.headers_idempotent' depends on axioms: [propext, Classical.choice, Quot.sound] -/
 #guard_msgs (whitespace := lax) in #print axioms Defaults.Statements.headers_idempotent
+
+/-- info: 'KatipoProofs.Spillover.Statements.at_most_once_send' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.at_most_once_send
+
+/-- info: 'KatipoProofs.Spillover.Statements.one_outcome' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.one_outcome
+
+/-- info: 'KatipoProofs.Spillover.Statements.refused_not_sent' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.refused_not_sent
+
+/-- info: 'KatipoProofs.Spillover.Statements.no_needless_refusal' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.no_needless_refusal
+
+/-- info: 'KatipoProofs.Spillover.Statements.reoffer_sends_twice' depends on axioms: [propext] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.reoffer_sends_twice
+
+/-- info: 'KatipoProofs.Spillover.Statements.old_refused_sent' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.old_refused_sent
+
+/-- info: 'KatipoProofs.Spillover.Statements.old_noproc_refused' depends on axioms: [propext, Quot.sound] -/
+#guard_msgs (whitespace := lax) in #print axioms Spillover.Statements.old_noproc_refused

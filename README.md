@@ -87,6 +87,11 @@ request, `async_*` returns the error itself (`worker_died`, `overload` or
 `admission_timeout`) and sends nothing. The one gap: a worker killed with
 `exit(Pid, kill)` sends nothing, so keep a timeout on the wait.
 
+A request goes on to another worker only from one that is full or not
+running. One whose worker dies after taking it, sync or async, fails with
+`worker_died` rather than be given to another worker, which would send it
+again.
+
 ## Streaming
 
 `stream => true` delivers the body as it arrives instead of buffering it.
@@ -288,21 +293,25 @@ the reason as the error's message.
 Of what curl itself does, the stub does what shows in a request or a
 response: a header with a blank value is not sent, a POST is given
 `Content-Type: application/x-www-form-urlencoded` unless it names its
-own, a `body` over `max_body_size` fails before any of the response is
-given, as one with a `Content-Length` does, a `{file, Path}` body must be
-a regular file, and CR, LF and NUL in response header values become
-spaces. It does not follow redirects, authenticate, or act on the
-connection, TLS, proxy, DNS or `low_speed_*` options. The response's
-`cookiejar` is the request's, its metrics are empty, and the curl-multi
-options are checked and then ignored.
+own, a `body` in the `gzip`, `deflate` or `identity` coding its
+`content-encoding` names is decoded unless the request has `decode =>
+false` (any other coding fails with `bad_content_encoding`, as with a
+curl built without it), a `body` over `max_body_size`, once decoded,
+fails before any of the response is given, as one with a
+`Content-Length` does, a `{file, Path}` body must be a regular file, and
+CR, LF and NUL in response header values become spaces. It does not
+follow redirects, authenticate, or act on the connection, TLS, proxy,
+DNS or `low_speed_*` options. The response's `cookiejar` is the
+request's, its metrics are empty, and the curl-multi options are checked
+and then ignored.
 
 ## Request options
 
 | Option                  | Type                                | Default     | Notes                                                                               |
 |:------------------------|:------------------------------------|:------------|:------------------------------------------------------------------------------------|
-| `headers`               | `[{iodata(), iodata()}]`            | `[]`        |                                                                                     |
+| `headers`               | `[{iodata(), iodata()}]`            | `[]`        | a name or value holding a CR, LF or NUL is `bad_opts`. A header with an empty value (or only whitespace) is not sent: it removes curl's own header of that name, such as `{<<"Accept">>, <<>>}` for curl's `Accept: */*`, or `{<<"Expect">>, <<>>}` for its `Expect: 100-continue`, rather than sending an empty one |
 | `cookiejar`             | opaque (returned in response)       | `[]`        |                                                                                     |
-| `body`                  | `iodata()` \| `{file, Path}` \| `{stream, #{length => N}}` | `<<>>`      | sent with every method but `head` (an error there); a key/value list is form-encoded, `{file, Path}` is read from the file as it is sent, never held in memory, and `{stream, _}` is sent on demand (async only; see Streaming a request body). Without a `content-type` header, only POST and form bodies get `application/x-www-form-urlencoded` |
+| `body`                  | `iodata()` \| `{file, Path}` \| `{stream, #{length => N}}` | `<<>>`      | sent with every method but `head` (an error there); a key/value list is form-encoded, `{file, Path}` is read from the file as it is sent, never held in memory, and `{stream, _}` is sent on demand (async only; see Streaming a request body). Iodata may be up to 2 GiB less 16 MiB, with the url, headers and cookies, past which the request is `bad_opts`; a larger body can go as a file or a stream. Without a `content-type` header, only POST and form bodies get `application/x-www-form-urlencoded` |
 | `connecttimeout_ms`     | `1..2147483647`                     | 30000       | [docs](https://curl.se/libcurl/c/CURLOPT_CONNECTTIMEOUT.html)                  |
 | `followlocation`        | `boolean()`                         | `false`     | [docs](https://curl.se/libcurl/c/CURLOPT_FOLLOWLOCATION.html)                  |
 | `ssl_verifyhost`        | `boolean()`                         | `true`      | [docs](https://curl.se/libcurl/c/CURLOPT_SSL_VERIFYHOST.html)                  |

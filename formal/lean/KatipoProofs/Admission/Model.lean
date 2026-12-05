@@ -10,6 +10,7 @@ Each `Step` constructor is one TLA+ action or one branch of it:
 | constructor        | TLA+ action                      | code                                   |
 |--------------------|----------------------------------|----------------------------------------|
 | `sendLive/Dead`    | `SendAsync`                      | `katipo:dispatch_async` / `pool_call`  |
+| `sendRaise`        | (none)                           | `dispatch_async`'s `catch`: wpool raised|
 | `expire`           | `Expire`                         | wall clock passes the stamped deadline |
 | `callerTimeout`    | `CallerTimeout`                  | `katipo:attempt/3` -> admission_timeout|
 | `sendCancel`       | `SendCancel`                     | `katipo:cancel/2`                      |
@@ -56,7 +57,15 @@ spec. The call sites:
   caller's `dispatch_async` on an admission error, the worker's
   `deliver/4` and `deliver_error/3`, and `terminate/2` via
   `notify_worker_died/2`. Hence `resolve` bumps all three counters.
-* `end_async/1` (span end only) on an effective cancel.
+* `end_async/1` (span end only) on an effective cancel, and in
+  `dispatch_async` when the admission raises (`sendRaise`), as wpool does
+  with `no_workers` for a pool stopped since the request read its
+  defaults. `attempt/3` catches every exit of the call itself, so what
+  propagates is raised before any worker was called: nothing else can end
+  that span, and the caller's exception is the request's one outcome.
+  The raise is not in the TLA+ spec, which has no pool to stop; here it
+  may happen to any request not yet sent. It records no metrics, so
+  `metrics` only bounds the outcomes from below.
 
 ## Configuration
 `callerTimeouts`, `deadline` and `slack` are the TLA+ constants
@@ -173,6 +182,10 @@ inductive Step (P : Params) : St R → St R → Prop
                         pending := upd s.pending r true }
   | sendDead (s : St R) (r : R) : s.sent r = false → s.wAlive = false →
       Step P s { resolve s r 1 with sent := upd s.sent r true }
+  | sendRaise (s : St R) (r : R) : s.sent r = false →
+      Step P s { s with sent := upd s.sent r true,
+                        delivered := upd s.delivered r (s.delivered r + 1),
+                        spans := upd s.spans r (s.spans r + 1) }
   | expire (s : St R) (r : R) : (P.callerTimeouts || P.deadline) = true →
       s.pending r = true → s.expired r = false →
       Step P s { s with expired := upd s.expired r true }

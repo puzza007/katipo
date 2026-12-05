@@ -98,6 +98,9 @@ theorem reachS_reach {P : Params} {s : St R} (h : ReachS P s) :
             he, by simp [hq], ?_⟩⟩
           simp
         | sendDead x h1 h2 => simp_all
+        | sendRaise x h1 =>
+          refine ⟨_, .step hr (.sendRaise _ x h1), .inr ⟨r, pre, rest, hw, hph, he, hq, ?_⟩⟩
+          simp
         | expire x h1 h2 h3 =>
           refine ⟨_, .step hr (.expire _ x h1 h2 h3), .inr ⟨r, pre, rest, hw, hph, ?_, hq, rfl⟩⟩
           by_cases hx : r = x <;> simp_all [upd]

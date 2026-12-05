@@ -17,7 +17,10 @@ All notable changes to this project are documented here. This project follows
   timeouts, `cancel/2`, retries, streaming in both directions and flow
   control work as on a real pool. A `Handler` that raises, exits or
   answers what is not a response fails its request with the new error
-  code `stub_failed`.
+  code `stub_failed`. A response body in the `gzip`, `deflate` or
+  `identity` coding its `content-encoding` names is decoded, as curl
+  decodes it, unless the request has `decode => false`; any other coding
+  fails the request with `bad_content_encoding`.
 - The `{defaults, Opts}` pool option gives every request on the pool
   default options and a `base_url` that a relative `url` is resolved
   against, so `url` is now optional in `request()` and `sync_request()`.
@@ -136,6 +139,64 @@ All notable changes to this project are documented here. This project follows
   not a key and value no longer crashes the caller.
 
 ### Fixed
+- A request taken by a worker that then died could be sent again by
+  another worker of the pool: when the worker picked was full and the
+  request spilled over to one that sent it and died before the response,
+  it was offered to the next, so a POST could reach the server twice. It
+  now fails with `worker_died`, as a request the first worker took does.
+  A worker not running under its name, as while it restarts, never got
+  the request, so the request goes to another worker instead, where
+  before it failed with `worker_died` when that worker was the one
+  picked at random.
+- A request header whose name or value held a CR or LF was sent as
+  given, so a value from outside could add headers of its own, or a
+  whole request (header injection, request smuggling). One with a NUL
+  was cut short there. Either is now `bad_opts`, naming the header's
+  position.
+- A NUL byte in the `url`, a cookie in the `cookiejar`, or the
+  `username`, `password`, `userpwd`, `keypasswd`, `proxy`, `interface` or
+  `doh_url` option now fails with `bad_opts`, as one in a path option
+  does. Before, curl quietly used only the part before it, so
+  `<<"http://h/a", 0, "/b">>` requested `/a`, and a password was sent cut
+  short. The C port refuses such a string too.
+- A message sent to a request's `Ref` that is not one of katipo's own,
+  or a call a pool worker does not know, crashed the worker, failing
+  every request in flight on it with `worker_died`. The `Ref` is an alias
+  of the worker, so anything holding one could do it. The worker now logs
+  such a message (at warning, only its outline) and drops it, and answers an
+  unknown call `{error, unknown_call}`.
+- An invalid `password`, `userpwd`, `keypasswd`, `sslkey_blob`, `url`,
+  `proxy` or `doh_url` (each of which may hold a user and password, or a
+  token in its query) or `cookiejar` is now named in
+  `bad_opts` as `{Option, invalid}`, without its value, as headers
+  already were: such errors are usually logged, and a string given where
+  a binary is wanted is an easy mistake to make with a password.
+- `katipo_pool:start/2,3` with a size of 0 started a pool with no
+  workers, on which every request raised `badarg`; a negative size failed
+  inside `wpool`. A size that is not a positive integer now fails with
+  `function_clause`, as a size that is not an integer did.
+- An async request whose admission raised, as one to a pool stopped
+  while the request was being made does with `no_workers`, left its
+  OpenTelemetry span open. It is now ended before the exception goes on
+  to the caller.
+- The C port did not check every allocation. Out of memory, a request
+  body whose buffer could not be had was given to curl as none of a
+  non-zero size, and curl would then have read the body from the port's
+  standard input, which is the pipe from Erlang. The port now exits on
+  any failed allocation, which its worker takes as any port death.
+- `ca_cache_timeout => 0` did not turn off curl's CA cache, as documented:
+  the port set `CURLOPT_CA_CACHE_TIMEOUT` only for a value other than 0,
+  so 0 left curl's default of a day. It is now passed on.
+- A request body of 2 GiB or more as iodata, or a `send_body/3` chunk of
+  2 GiB or more, killed the worker's C port, and with it every request in
+  flight on the worker: the port read a frame with a call that counts in
+  a C `int`, and decoded the body with sizes that are. The port now reads
+  a frame of any size `{packet, 4}` carries, so a chunk up to the
+  documented 4 GiB (less 4 KiB, which the chunk's command takes) goes
+  through, and a request whose body as iodata, url, headers and cookies
+  come to over 2 GiB less 16 MiB encoded is `bad_opts`
+  (`{request, too_large}`); a `{file, _}` or `{stream, _}` body does not
+  count.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

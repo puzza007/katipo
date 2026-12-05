@@ -20,6 +20,8 @@
 %% etc. macros (those are only used on the always-well-typed encode path).
 -define(RAW_GET, 0).
 -define(RAW_OPT_HTTP_AUTH, 12).
+-define(RAW_OPT_PASSWORD, 14).
+-define(RAW_OPT_SSLKEY_BLOB, 26).
 -define(RAW_AUTH_NTLM, 103).
 -define(RAW_AUTH_NEGOTIATE, 104).
 
@@ -230,6 +232,9 @@ groups() ->
        request_header_non_utf8_name,
        request_header_invalid,
        path_opts_not_text,
+       string_opts_nul,
+       secrets_not_shown,
+       body_too_large,
        int_opts_out_of_range,
        bad_opts_names_everything,
        body_frame_shares_large_body,
@@ -249,7 +254,8 @@ groups() ->
        unknown_int_opt_ignored,
        unknown_binary_opt_ignored,
        http_auth_ntlm_accepted,
-       http_auth_negotiate_accepted]},
+       http_auth_negotiate_accepted,
+       malformed_nul_in_strings]},
      {digest, [],
       [basic_authorised,
        basic_authorised_userpwd,
@@ -342,6 +348,7 @@ groups() ->
        otel_metrics_recorded,
        otel_async_span_created,
        otel_async_metrics_recorded,
+       otel_async_span_ended_on_raise,
        otel_url_sanitization]},
      %% Alone: it changes the VM's working directory.
      {cwd, [], [file_body_relative]},
@@ -832,7 +839,8 @@ cookies_bad_cookie_jar(_) ->
     %% URL doesn't matter - request fails during option validation
     Url = <<"https://localhost/cookies/delete?cname">>,
     CookieJar = ["has to be a binary"],
-    Message = <<"[{cookiejar,[\"has to be a binary\"]}]">>,
+    %% Named without its value, as cookies may hold a session.
+    Message = <<"[{cookiejar,invalid}]">>,
     {error, #{code := bad_opts, message := Message}} =
         katipo:get(?POOL, Url, #{cookiejar => CookieJar}).
 
@@ -1212,6 +1220,27 @@ raw_probe(Opts) ->
     {ok, {error, {{Self, Ref}, {Code, _Msg, _Metrics}}}} = Result,
     Code.
 
+%% The port refuses a string with a NUL, at which curl would end it, as
+%% katipo_req does before it: the url, a header, a cookie, a file body's
+%% path and a string option. A key blob is bytes, not a string.
+malformed_nul_in_strings(_Config) ->
+    Nul = <<"a", 0, "b">>,
+    Url = <<"http://127.0.0.1:1/">>,
+    [begin
+         Port = open_raw_port(),
+         Self = self(),
+         Ref = make_ref(),
+         ok = raw_send(Port, {Self, Ref, ?RAW_GET, U, Hs, Cs, Body, Opts}),
+         Expected = bad_opts_response(Self, Ref),
+         Expected = raw_recv(Port, 5000),
+         close_raw_port(Port)
+     end || {U, Hs, Cs, Body, Opts} <- [{<<Url/binary, Nul/binary>>, [], [], <<>>, []},
+                                        {Url, [<<"X-A: ", Nul/binary>>], [], <<>>, []},
+                                        {Url, [], [Nul], <<>>, []},
+                                        {Url, [], [], {file, Nul}, []},
+                                        {Url, [], [], <<>>, [{?RAW_OPT_PASSWORD, Nul}]}]],
+    true = raw_probe([{?RAW_OPT_SSLKEY_BLOB, Nul}]) =/= bad_opts.
+
 unknown_int_opt_ignored(_Config) ->
     Code = raw_probe([{9999, 42}]),
     true = Code =/= bad_opts.
@@ -1508,7 +1537,7 @@ bad_opts_names_everything(_) ->
     {error, #{message := <<"[{body,{invalid_body,not_a_form}}]">>}} =
         katipo:check_opts(#{method => post, body => [{<<"a">>, <<"b">>}, foo]}, sync),
     %% A rule is not broken by an option that is itself invalid.
-    {error, #{message := <<"[{url,\"http://x\"}]">>}} =
+    {error, #{message := <<"[{url,invalid}]">>}} =
         katipo:req(?POOL, #{url => "http://x"}),
     {error, #{message := <<"[{stream,yes}]">>}} =
         katipo:check_opts(#{stream => yes, stream_window => 8}, async),
@@ -1525,6 +1554,72 @@ path_opts_not_text(_) ->
                   "/certs/a.pem\0junk", <<"/certs/a.pem", 0, "junk">>]],
     ok = katipo:check_opts(#{capath => [<<"/certs/"/utf8>>, "\x{e9}.pem"]}),
     ok.
+
+%% The C port hands curl each string as a C string, which a NUL would end:
+%% the url would name another resource, a password would be cut short. A
+%% NUL in any of them, or in a cookie, is bad_opts, as in a path option.
+string_opts_nul(_) ->
+    Nul = <<"a", 0, "b">>,
+    Opts = [url, username, password, proxy, interface, keypasswd, userpwd] ++
+        [doh_url || katipo:doh_url_available()],
+    [{error, #{code := bad_opts}} = katipo:check_opts(#{Opt => Nul}) || Opt <- Opts],
+    {error, #{code := bad_opts}} = katipo:check_opts(#{cookiejar => [<<"c">>, Nul]}),
+    {ok, Server, Port} = katipo_script_server:start([]),
+    Url = katipo_script_server:url(Port),
+    {error, #{code := bad_opts}} = katipo:get(?POOL, <<Url/binary, "echo", 0, "/rest">>),
+    {error, #{code := bad_opts}} =
+        katipo:get(?POOL, Url, #{username => <<"user">>, password => <<"pa", 0, "ss">>}),
+    receive {script_request, Server, _, _} -> ct:fail(sent) after 100 -> ok end,
+    ok = katipo_script_server:stop(Server).
+
+%% An invalid option that may hold a secret is named without its value,
+%% by check_opts/2, by a request and by a pool given it as a default: the
+%% error is usually logged.
+secrets_not_shown(_) ->
+    Secret = "hunter2",
+    Opts = #{password => Secret, userpwd => "bob:" ++ Secret, keypasswd => Secret,
+             sslkey_blob => Secret, proxy => "http://bob:" ++ Secret ++ "@proxy",
+             cookiejar => [Secret]},
+    {error, #{code := bad_opts, message := Checked}} = katipo:check_opts(Opts),
+    {error, #{code := bad_opts, message := Sent}} =
+        katipo:get(?POOL, <<"http://192.0.2.1">>, Opts),
+    {error, #{code := bad_opts, message := Default}} =
+        katipo_pool:start(secrets_not_shown, 1, [{defaults, Opts}]),
+    {error, #{code := bad_opts, message := Nul}} =
+        katipo:check_opts(#{password => <<"hunter2", 0>>}),
+    {error, #{code := bad_opts, message := <<"[{url,invalid}]">> = Url}} =
+        katipo:get(?POOL, <<"http://bob:hunter2@h/a", 0, "b">>),
+    {error, #{code := bad_opts, message := <<"[{doh_url,invalid}]">> = Doh}} =
+        katipo:check_opts(#{doh_url => "https://bob:hunter2@doh/"}),
+    [nomatch = binary:match(M, <<"hunter2">>) || M <- [Checked, Sent, Default, Nul, Url, Doh]],
+    {ok, Tokens, _} = erl_scan:string(binary_to_list(Checked) ++ "."),
+    {ok, Named} = erl_parse:parse_term(Tokens),
+    [] = Named -- [{K, invalid} || K <- maps:keys(Opts)],
+    <<"[{password,invalid}]">> = Nul.
+
+%% A request the port could not take in one frame -- it decodes the frame
+%% with sizes that are C ints, and would die on one of 2 GiB, failing every
+%% request in flight on it -- is bad_opts. What counts is the request as
+%% encoded: an iolist's elements each add to it, and so do the headers.
+%% The pieces are one binary referenced again and again, so nothing that
+%% large is made.
+body_too_large(_) ->
+    TooLarge = <<"[{request,too_large}]">>,
+    Piece = binary:copy(<<"x">>, 16 bsl 20),
+    Most = lists:duplicate(126, Piece),
+    ok = katipo:check_opts(#{method => post, body => Most}),
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => [Piece, Piece | Most]}),
+    Header = {<<"X-Big">>, binary:copy(<<"y">>, 32 bsl 20)},
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => Most, headers => [Header]}),
+    Small = lists:duplicate(4200000, binary:copy(<<"z">>, 507)),
+    true = iolist_size(Small) < 16#7f000000,
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => Small}),
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:req(?POOL, #{url => <<"http://192.0.2.1">>, method => post,
+                            body => lists:duplicate(256, Piece)}).
 
 sslversion(Config) ->
     CACert = ?config(cacert_file, Config),
@@ -2143,6 +2238,19 @@ request_header_invalid(_Config) ->
                                         {<<"X-Retry">>, 3}]}),
     {error, #{message := <<"[{headers,{invalid_header,2}}]">>}} =
         katipo:check_opts(#{headers => [{<<"a">>, <<"b">>} | bad]}),
+    %% A CR or LF would let a header add headers, or a request, of its
+    %% own, and the C port would end a header at a NUL; in a name as in a
+    %% value, given as a binary or as an iolist.
+    Bad = [{<<"X-A">>, <<"v\r\nX-Injected: yes">>}, {<<"X-A">>, <<"v\nX-B: c">>},
+           {<<"X-A">>, <<"v\r">>}, {<<"X-A">>, [<<"1">>, 0, <<"2">>]},
+           {<<"X-A\r\nX-B">>, <<"v">>}, {"X-A\0", <<"v">>}],
+    [{error, #{code := bad_opts, message := <<"[{headers,{invalid_header,2}}]">>}} =
+         katipo:req(?POOL, #{url => <<"http://192.0.2.1">>,
+                             headers => [{<<"Authorization">>, <<"Bearer s3cr3t">>}, H]})
+     || H <- Bad],
+    {error, #{code := bad_opts}} =
+        katipo_pool:start(request_header_invalid, 1,
+                          [{defaults, #{headers => [{<<"X-A">>, <<"v\r\nX-B: c">>}]}}]),
     ok.
 
 %% -- drip-server streaming tests -----------------------------------------
@@ -2374,6 +2482,27 @@ otel_async_metrics_recorded(_Config) ->
                          #{ssl_verifyhost => false, ssl_verifypeer => false}),
     {ok, #{status := 200}} = katipo:await(Ref),
     assert_request_counter().
+
+%% A pool stopped between the request reading its defaults and its
+%% admission makes wpool exit no_workers in the caller; the async span
+%% started for the request is still ended, not left open.
+otel_async_span_ended_on_raise(_Config) ->
+    ok = setup_span_exporter(),
+    Pool = otel_async_span_ended_on_raise,
+    {ok, _} = katipo_pool:start(Pool, 1),
+    ok = meck:new(katipo_defaults, [passthrough]),
+    try
+        meck:expect(katipo_defaults, merge_into,
+                    fun(P, Opts) ->
+                            Merged = meck:passthrough([P, Opts]),
+                            ok = katipo_pool:stop(P),
+                            Merged
+                    end),
+        {'EXIT', no_workers} = (catch katipo:async_get(Pool, <<"http://192.0.2.1/">>))
+    after
+        meck:unload(katipo_defaults)
+    end,
+    assert_span_name(<<"HTTP GET">>).
 
 %% Point the OTel span/metric exporters at this (the test) process so it can
 %% receive {span, _} / {otel_metric, _} messages.

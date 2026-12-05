@@ -487,6 +487,38 @@ static void complete_conn(GlobalInfo *global, ConnInfo *conn, CURLcode res);
 typedef enum { BODY_CHUNK, BODY_EOF, BODY_BAD } BodyPart;
 static int multi_timer_cb(CURLM *multi, long timeout_ms, void *userp);
 
+/* Allocate, or exit if there is no memory to be had: the port cannot go
+ * on without it, and carrying on with a NULL is worse (a NULL POSTFIELDS
+ * with a size makes curl read the body from stdin, which is the pipe from
+ * Erlang). The worker takes the exit as it takes any port death. */
+static void *xmalloc(size_t size) {
+  void *p = malloc(size);
+
+  if (p == NULL && size > 0) {
+    errx(2, "Could not allocate %zu bytes, exiting!", size);
+  }
+  return p;
+}
+
+static void *xcalloc(size_t n, size_t size) {
+  void *p = calloc(n, size);
+
+  if (p == NULL) {
+    errx(2, "Could not allocate %zu bytes, exiting!", n * size);
+  }
+  return p;
+}
+
+static struct curl_slist *xslist_append(struct curl_slist *list,
+                                        const char *s) {
+  struct curl_slist *appended = curl_slist_append(list, s);
+
+  if (appended == NULL) {
+    errx(2, "curl_slist_append failed, exiting!");
+  }
+  return appended;
+}
+
 /* Die if we get a bad CURLMcode somewhere */
 static void mcode_or_die(const char *where, CURLMcode code) {
   if (CURLM_OK != code) {
@@ -1017,13 +1049,16 @@ static void setsock(SockInfo *f, curl_socket_t s, CURL *e, int act,
   if (f->evset)
     event_free(f->ev);
   f->ev = event_new(global->evbase, f->sockfd, kind, event_cb, global);
+  if (f->ev == NULL) {
+    errx(2, "event_new failed, exiting!");
+  }
   f->evset = 1;
   event_add(f->ev, NULL);
 }
 
 static void addsock(curl_socket_t s, CURL *easy, int action,
                     GlobalInfo *global) {
-  SockInfo *fdp = calloc(1, sizeof(*fdp));
+  SockInfo *fdp = xcalloc(1, sizeof(*fdp));
 
   fdp->global = global;
   setsock(fdp, s, easy, action, global);
@@ -1436,7 +1471,7 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
   CURLMcode rc;
   struct curl_slist *nc;
 
-  conn = calloc(1, sizeof(*conn));
+  conn = xcalloc(1, sizeof(*conn));
   /* calloc zero-initializes the struct, so error/num_headers already start
    * empty. */
 
@@ -1495,11 +1530,7 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
    * streamed body's first demand: send it straight away instead, unless
    * the caller asks for Expect itself. */
   if (conn->upload_stream && !has_header(conn->req_headers, "Expect:")) {
-    nc = curl_slist_append(conn->req_headers, "Expect:");
-    if (nc == NULL) {
-      errx(2, "curl_slist_append failed, exiting!\n");
-    }
-    conn->req_headers = nc;
+    conn->req_headers = xslist_append(conn->req_headers, "Expect:");
   }
   curl_easy_setopt(conn->easy, CURLOPT_HTTPHEADER, conn->req_headers);
   if (eopts.curlopt_http_version) {
@@ -1544,8 +1575,9 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
                      eopts.curlopt_cacert);
   }
   #if LIBCURL_VERSION_NUM >= 0x075700 /* Available since 7.87.0 */
-  /* CA cache only works when CAPATH is not set (single file, not directory) */
-  if (eopts.curlopt_capath == NULL && eopts.curlopt_ca_cache_timeout != 0) {
+  /* CA cache only works when CAPATH is not set (single file, not
+   * directory). 0 is passed on too: it is how curl is told not to cache. */
+  if (eopts.curlopt_capath == NULL) {
     curl_easy_setopt(conn->easy, CURLOPT_CA_CACHE_TIMEOUT, eopts.curlopt_ca_cache_timeout);
   }
   #endif
@@ -1658,6 +1690,13 @@ static void send_parse_error_to_erlang(GlobalInfo *global,
   ei_x_free(&result);
 }
 
+/* Whether a string decoded from Erlang holds a NUL, at which curl, given
+ * it as a C string, would end it. katipo_req rejects such a string as
+ * bad_opts; this is the port's own check. */
+static int has_nul(const char *str, int size) {
+  return memchr(str, '\0', (size_t)size) != NULL;
+}
+
 static int parse_slist(char *buf, int *index, struct curl_slist **out) {
   int num_items;
   int erl_type;
@@ -1672,13 +1711,13 @@ static int parse_slist(char *buf, int *index, struct curl_slist **out) {
     if (ei_get_type(buf, index, &erl_type, &size)) {
       return -1;
     }
-    char *item = (char *)malloc(size + 1);
-    if (ei_decode_binary(buf, index, item, &sizel)) {
+    char *item = (char *)xmalloc((size_t)size + 1);
+    if (ei_decode_binary(buf, index, item, &sizel) || has_nul(item, size)) {
       free(item);
       return -1;
     }
     item[size] = '\0';
-    *out = curl_slist_append(*out, item);
+    *out = xslist_append(*out, item);
     free(item);
   }
   if (num_items > 0 && ei_skip_term(buf, index)) {
@@ -1720,8 +1759,9 @@ static int parse_body(char *buf, int *index, ReqBody *body) {
         erl_type != ERL_BINARY_EXT) {
       return -1;
     }
-    body->path = (char *)malloc(size + 1);
-    if (body->path == NULL || ei_decode_binary(buf, index, body->path, &len)) {
+    body->path = (char *)xmalloc((size_t)size + 1);
+    if (ei_decode_binary(buf, index, body->path, &len) ||
+        has_nul(body->path, size)) {
       free(body->path);
       body->path = NULL;
       return -1;
@@ -1734,7 +1774,7 @@ static int parse_body(char *buf, int *index, ReqBody *body) {
     return -1;
   }
   *index = index_prev;
-  body->data = (char *)malloc(body->size);
+  body->data = (char *)xmalloc((size_t)body->size);
   if (ei_decode_iodata(buf, index, &body->size, body->data)) {
     free(body->data);
     body->data = NULL;
@@ -1847,8 +1887,9 @@ static int parse_eopts(char *buf, int *index, EasyOpts *eopts) {
       }
       break;
     case ERL_BINARY_EXT:
-      eopt_binary = (char *)malloc(size + 1);
-      if (ei_decode_binary(buf, index, eopt_binary, &sizel)) {
+      eopt_binary = (char *)xmalloc((size_t)size + 1);
+      if (ei_decode_binary(buf, index, eopt_binary, &sizel) ||
+          (eopt != K_CURLOPT_SSLKEY_BLOB && has_nul(eopt_binary, size))) {
         free(eopt_binary);
         return -1;
       }
@@ -1955,11 +1996,8 @@ static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
   EasyOpts eopts = {0};
 
   index = 0;
-  pid = malloc(sizeof(*pid));
-  ref = malloc(sizeof(*ref));
-  if (pid == NULL || ref == NULL) {
-    goto cleanup;
-  }
+  pid = xmalloc(sizeof(*pid));
+  ref = xmalloc(sizeof(*ref));
 
   if (ei_decode_version(buf, &index, &version) ||
       ei_decode_tuple_header(buf, &index, &arity) ||
@@ -2036,11 +2074,8 @@ static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
    * stays 0), matching the behaviour before cancellation was added. */
   have_identity = 1;
 
-  url = (char *)malloc(size + 1);
-  if (url == NULL) {
-    goto cleanup;
-  }
-  if (ei_decode_binary(buf, &index, url, &sizel)) {
+  url = (char *)xmalloc((size_t)size + 1);
+  if (ei_decode_binary(buf, &index, url, &sizel) || has_nul(url, size)) {
     goto cleanup;
   }
   url[size] = '\0';
@@ -2136,13 +2171,21 @@ static void erl_input(struct bufferevent *ev, void *arg) {
       }
     }
 
-    buf = (char *)malloc(len);
-    if (buf == NULL) {
-      errx(2, "Could not allocate %u bytes for incoming term", len);
-    }
-    data_read = bufferevent_read(global->from_erlang, buf, len);
-    if (data_read != len) {
-      errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
+    buf = (char *)xmalloc(len);
+    /* evbuffer_remove, under bufferevent_read, returns an int, so a frame
+     * of 2 GiB or more, as a body chunk can be, is read in pieces. */
+    for (data_read = 0; data_read < len;) {
+      size_t want = len - data_read;
+      int got;
+
+      if (want > INT_MAX) {
+        want = INT_MAX;
+      }
+      got = evbuffer_remove(input, buf + data_read, want);
+      if (got <= 0) {
+        errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
+      }
+      data_read += (size_t)got;
     }
 
     handle_frame(global, buf, len);

@@ -108,9 +108,16 @@
 %% The largest declared length of a streamed body: the port reads it as a
 %% signed 64-bit curl_off_t.
 -define(MAX_STREAM_LENGTH, 16#7fffffffffffffff).
+%% The largest request, as encoded in its #req: the port decodes the frame
+%% the worker makes of it with ei, which counts in C ints, and 16 MiB is
+%% left for what the worker adds (the caller's pid and ref, the option
+%% ids). A frame of 2 GiB or more would kill the port, and every request
+%% in flight on it.
+-define(MAX_REQ_SIZE, 16#7f000000).
 %% The largest chunk send_body/3 takes: a port frame's 4-byte length, less
-%% room for the term in front of the chunk.
--define(MAX_BODY_CHUNK, 16#ffffff00).
+%% room for the term in front of the chunk, whose pid and ref each name
+%% the node (an atom of up to 255 characters, 1020 bytes).
+-define(MAX_BODY_CHUNK, 16#fffff000).
 -define(IS_INT_OPT(X, Min),
         (is_integer(X) andalso X >= Min andalso X =< ?MAX_INT_OPT)).
 %% Bound on the admission gen_server:call into a pool worker. Admission is a

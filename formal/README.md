@@ -28,9 +28,11 @@ java -cp tla2tools.jar tlc2.TLC -deadlock -workers auto -config KatipoFixed.cfg 
 
 Caller → `katipo_worker` gen_server → C port/libcurl: the `Reqs` registry,
 per-request timers, cancels, port death, worker crash, supervisor restart,
-the bounded admission call and its deadline. The sync path is not modeled:
-`gen_server:call`'s monitor already turns worker death into an exit that
-`katipo:call_worker/2` maps to `worker_died`.
+the bounded admission call and its deadline. The sync path is not modeled
+here: `gen_server:call`'s monitor already turns worker death into an exit
+that `katipo:call_worker/2` maps to `worker_died`. How either kind of
+request spills over to the pool's other workers is `KatipoSpillover.tla`'s
+(below).
 
 | config | spec | question | result |
 |---|---|---|---|
@@ -63,6 +65,64 @@ by the slow worker. The transfer ran, and a terminal message arrived for a
 `Ref` the caller never saw. Trace: `SendAsync → Expire → CallerTimeout →
 WorkerRecvReq → WorkerAdmitCheck → WorkerAdmitReply`. Reproduced by
 `no_message_after_admission_timeout` (fails before the fix, passes after).
+
+### Spillover across workers
+
+`KatipoSpillover.tla`: one request's admission across a pool of `N`
+workers, sync or async: `katipo:pool_call/2`'s first attempt at wpool's
+random pick, `attempt/3`'s reading of the call's result,
+`spillover_candidates/2` and `spillover/4`. The worker side is
+`katipo_worker:handle_call/3` in three steps (take the call; reply
+`overload` or write the request to the port; reply), and a worker can die
+before taking the call, after taking it, after writing it and after
+replying, then restart under its name with a new pid. Whether a worker is
+at `max_in_flight` is the environment's choice at every moment, which
+stands for every other caller. The pool can be stopped: its supervisor
+shuts the workers down, and its name goes once all are down. With
+`Bounded` (async), the call may time out and leave the request in the
+mailbox, where the worker may still take and send it: the deadline that
+refuses it is `KatipoFixed.tla`'s and is not relied on here. Three
+constants switch the fix of 74e4784 off piece by piece: `ReofferDied`
+(spillover goes on after `worker_died`), `NoprocSeen` (`attempt/3` tells
+`noproc` apart and spills over on it) and `CatchNoWorkers`
+(`spillover_candidates/2` catches `no_workers`). The protocol before the
+fix is `TRUE`, `FALSE`, `FALSE`.
+
+| config | question | result |
+|---|---|---|
+| `KatipoSpillover.cfg` | sync, 3 workers, 2 deaths, stop: written to a port at most once (`AtMostOnceSend`), one outcome, a refused request never written (`RefusedNotSent`), `overload` only if some worker was full, refused only once every worker was found full or not running (`NoNeedlessRefusal`), `no_workers` only from the first pick (`NoLateRaise`), and the Lean invariants, mirrored | pass (830,800 states) |
+| `KatipoSpilloverAsync.cfg` | the same, async, the call able to time out | pass (1,200,880 states) |
+| `KatipoSpilloverTwo.cfg` | the same with two requests sharing the pool, 1 death, symmetry | pass (103,316,120 states, ~3 min) |
+| `KatipoSpilloverLiveness.cfg` | fair to the caller and the workers, whatever dies, restarts, fills or stops: does every caller get an outcome? | pass |
+| `KatipoSpilloverOld.cfg` | before the fix: is a request ever written twice? | **fails** (fixed): the first pick is full, worker 2 writes the request and dies, worker 3 writes it again |
+| `KatipoSpilloverOldRefused.cfg` | before the fix, 2 workers: is a caller told `overload` for a request that was written? | **fails** (fixed) |
+| `KatipoSpilloverOldNoproc.cfg` | before the fix: is a request refused while a worker runs with room? | **fails** (fixed): `Die(1) → Begin → Return`, the random pick restarting |
+| `KatipoSpilloverOldRaise.cfg` | before the fix: does `no_workers` reach a caller already in spillover? | **fails** (fixed): the pool stopped between the first attempt and the candidates |
+| `KatipoSpilloverOldOutcome.cfg` | before the fix: did every caller still get exactly one outcome? | pass |
+| `KatipoSpilloverReoffer.cfg` | sabotage: the `noproc` fix alone, `worker_died` not final | **fails** as expected: written twice |
+| `KatipoSpilloverNoprocDied.cfg` | sabotage: `worker_died` final, `noproc` taken for it | **fails** as expected: refused with a worker free |
+| `KatipoSpilloverNoCatch.cfg` | sabotage: `no_workers` not caught | **fails** as expected |
+
+**Found** (fixed in 74e4784, before this model): a sync request's call
+lasts its whole transfer and an async one is written to the port before
+the reply, so `worker_died` may come after the request was sent. Going on
+to the next candidate then sent a POST twice, or told the caller
+`overload` for a request that had gone out, and a caller retrying that
+sent it again. Each piece of the fix is load-bearing on its own: the
+sabotage configs each break the property the piece is for.
+`NoNeedlessRefusal` is the most that can be said, not "never refused while
+a worker has room": a worker passed over as full may have room a moment
+later, one not running may come back, and the candidates are read once.
+A worker that dies with the call still in its mailbox, before taking it,
+refuses the request as `worker_died` though nothing was sent: the caller
+sees the same exit either way, and the model counts that as a death, not
+a refusal. Witnesses (`-inv`, on the async config): a request taken after
+a full first pick (`WitnessSpilledOk`) or a first pick not running
+(`WitnessNoprocSpilled`), a spilled-over request written by a worker that
+then died (`WitnessDiedAfterSend`), a refusal for want of a running worker
+(`WitnessNowork`), and the pool gone between the first attempt and the
+candidates (`WitnessGoneMidway`) all happen. Every action fires
+(`-coverage 1`); the branches that never do are the knobs set off.
 
 ### Streaming flow control
 
@@ -410,8 +470,12 @@ uses it. The url's resolution and `uri_string`'s normalisation are trusted.
 
 The telemetry counters exist only in the Lean model. They count the
 `katipo_span` calls at each code site: `finish_async/4` on every terminal
-outcome, and `end_async/1` on an effective cancel. No step reads them, so
-they add nothing to the TLA+ spec's behaviours.
+outcome, and `end_async/1` on an effective cancel or when the admission
+raises (`sendRaise`: wpool's `no_workers` for a pool stopped since the
+request read its defaults; `attempt/3` catches every exit of the call
+itself, so a raise means no worker was called). No step reads them, so
+they add nothing to the TLA+ spec's behaviours; `sendRaise` is a Lean-only
+step, as the TLA+ spec has no pool to stop.
 
 These hold under `Safe P`, which is either the shipped protocol (deadline plus
 slack) or the pre-#185 one whose caller never gave up.
@@ -446,6 +510,33 @@ conditions, and `wenabled_step` / `tenabled_step` show each one implies
 TLA's `ENABLED`, so they are no stronger than `WF_vars`. The proof walks a
 request through four stages (queued, being admitted, held with its timer
 armed, timeout queued), each ended by a fair action that lowers a measure.
+
+### Spillover: any number of workers and deaths
+
+`Spillover/Model.lean` transcribes `KatipoSpillover.tla` without its
+bounds: any number of workers, requests, deaths and restarts. It says more
+than the code in two ways: a worker may die whenever it runs, the stop
+included, and the candidates are any list in which each of the pool's
+workers appears, is not running, or was already found full or not
+running, which `spillover_candidates/2`'s rotation and both of its
+exclusions are.
+
+| theorem | says |
+|---|---|
+| `at_most_once_send` | with `worker_died` final, no request is written to a port twice, across all workers |
+| `one_outcome` | each caller has one outcome once done, none before, whatever the knobs |
+| `refused_not_sent` | a caller told `overload`, or `worker_died` for want of a worker running, was never sent |
+| `no_needless_refusal` | with the fix, a request is refused only once every worker was found full or not running |
+| `reoffer_sends_twice` | going on after `worker_died` sends twice, whatever the other knobs and the pool (explicit trace) |
+| `old_refused_sent`, `old_noproc_refused` | before the fix: `overload` for a request that was sent, and a refusal with a worker running with room (explicit traces) |
+
+The proof is three invariants: every send is the current call's, and a
+caller about to offer the request again holds a call that was answered
+`overload` or never sent (`Once`); a caller has an outcome exactly when
+done (`Outc`); every worker passed over was found full or not running,
+and a pool gone has none running (`Seen`). They are mirrored as
+`LeanInv` in `KatipoSpillover.tla`, which the passing safety configs
+check. Liveness is TLC-checked only.
 
 ### Which mechanisms are redundant
 
@@ -602,7 +693,7 @@ port and streaming credit accounting are not. Telemetry is not observed
 directly: its counters follow from deliveries by construction of the code
 (`finish_async/4` sits beside every send), which the model assumes. Caller
 outcomes are matched by attempt; spillover across workers is visible only
-as separate attempts.
+as separate attempts (`KatipoSpillover.tla` models it).
 
 ## Trusted, not proved
 
@@ -644,6 +735,15 @@ as separate attempts.
   map (port id -> key) that `current/2` resolves a port message through:
   each message names its request directly, and the map's upkeep is left
   to `stale_port_output_dropped` and the other worker tests.
+
+- Spillover: no worker exits with reason `noproc` (`katipo_worker` stops
+  with `port_died`, its supervisor with `shutdown` or `kill`), so a call
+  that exits `noproc` reached no process and sent nothing; a reply sent
+  before a worker died reaches the caller before the monitor's `'DOWN'`.
+  From worker_pool 6.5.3: `wpool:call/4` with `random_worker` picks any of
+  the pool's worker names, running or not, and `wpool:get_workers/1` exits
+  `no_workers` once the pool's name is gone. Anchor: `katipo.erl` as of
+  74e4784.
 
 - Pool defaults: wpool stores a pool's options before its workers start,
   restarts a pool from the same options, and `find_wpool/1` gives them only

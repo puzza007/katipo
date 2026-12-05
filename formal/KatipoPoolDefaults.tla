@@ -17,9 +17,11 @@
 (*    none, wpool rebuilds options without G and stores them over whatever *)
 (*    the term holds by then (or gives up, no_workers). With Fallback, a   *)
 (*    caller with rebuilt options asks a worker for its G, failing if none *)
-(*    answers. Then the pool call: no_workers unless the pool's workers    *)
-(*    are there. With GenCheck the request carries the generation it read, *)
-(*    and a worker refuses any other.                                      *)
+(*    answers. Then the pool call: an error unless the pool's workers are  *)
+(*    there. With GenCheck the request carries the generation it read,     *)
+(*    and a worker refuses any other. A call that finds a worker not       *)
+(*    running (noproc) is offered to the others registered by then: as     *)
+(*    the failed attempt changed nothing, that is Call taken later.        *)
 (*                                                                         *)
 (* Over-approximations: callers, crashes and the admin act in any order;   *)
 (* a dying pool's workers may still serve a call or answer an ask; a      *)
@@ -151,7 +153,8 @@ Ask(c) ==
      ELSE pc' = [pc EXCEPT ![c] = "done"] /\ UNCHANGED v
   /\ UNCHANGED <<child, reg, term, wgen, stopping, ran, starts, crashes>>
 
-\* The pool call: served, refused for its generation, or no_workers.
+\* The pool call: served, refused for its generation, or no worker running
+\* (no_workers, or worker_died once spillover finds none).
 Call(c) ==
   /\ pc[c] = "read"
   /\ pc' = [pc EXCEPT ![c] = "done"]
