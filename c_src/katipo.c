@@ -633,16 +633,35 @@ static int is_interim_status_line(const char *header, size_t len) {
   return space != NULL && space + 1 < header + len && space[1] == '1';
 }
 
+/* [{Name, Seconds}] for the seven timings. Encoded term by term:
+ * ei_x_format parses its format string on every call, which cost more
+ * than all the rest of a response's encoding. */
 static void encode_metrics(ei_x_buff *result, ConnInfo *conn) {
-  if (ei_x_format_wo_ver(result,
-        "[{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f},{~a,~f}]",
-        "total_time", conn->total_time,
-        "namelookup_time", conn->namelookup_time,
-        "connect_time", conn->connect_time,
-        "appconnect_time", conn->appconnect_time,
-        "pretransfer_time", conn->pretransfer_time,
-        "redirect_time", conn->redirect_time,
-        "starttransfer_time", conn->starttransfer_time)) {
+  const struct {
+    const char *name;
+    double value;
+  } metrics[] = {
+    { "total_time", conn->total_time },
+    { "namelookup_time", conn->namelookup_time },
+    { "connect_time", conn->connect_time },
+    { "appconnect_time", conn->appconnect_time },
+    { "pretransfer_time", conn->pretransfer_time },
+    { "redirect_time", conn->redirect_time },
+    { "starttransfer_time", conn->starttransfer_time },
+  };
+  const int n = (int)(sizeof(metrics) / sizeof(metrics[0]));
+
+  if (ei_x_encode_list_header(result, n)) {
+    errx(2, "Failed to encode metrics");
+  }
+  for (int i = 0; i < n; i++) {
+    if (ei_x_encode_tuple_header(result, 2) ||
+        ei_x_encode_atom(result, metrics[i].name) ||
+        ei_x_encode_double(result, metrics[i].value)) {
+      errx(2, "Failed to encode metrics");
+    }
+  }
+  if (ei_x_encode_empty_list(result)) {
     errx(2, "Failed to encode metrics");
   }
 }
