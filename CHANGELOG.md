@@ -145,6 +145,11 @@ All notable changes to this project are documented here. This project follows
   the request, so the request goes to another worker instead, where
   before it failed with `worker_died` when that worker was the one
   picked at random.
+- A request header whose name or value held a CR or LF was sent as
+  given, so a value from outside could add headers of its own, or a
+  whole request (header injection, request smuggling). One with a NUL
+  was cut short there. Either is now `bad_opts`, naming the header's
+  position.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

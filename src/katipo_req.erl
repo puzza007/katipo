@@ -250,9 +250,11 @@ without_nul(Bin) ->
     end.
 
 %% Each header must be a {Name, Value} pair of binaries or iolists; a bare
-%% integer would otherwise go out as a single byte. A bad one is named by
-%% its position (from 1), not echoed: headers carry credentials, and the
-%% error is usually logged.
+%% integer would otherwise go out as a single byte. Neither may hold a CR
+%% or LF, which would end the line curl sends, so that a value could add
+%% headers of its own or a whole request, nor a NUL, at which the C port's
+%% string would end. A bad one is named by its position (from 1), not
+%% echoed: headers carry credentials, and the error is usually logged.
 -spec headers_to_binary(term()) -> {ok, [binary()]} | {error, pos_integer()}.
 headers_to_binary(Headers) ->
     headers_to_binary(Headers, 1, []).
@@ -269,7 +271,9 @@ headers_to_binary(_ImproperTail, N, _) ->
 
 header_line({K, V}) when (is_binary(K) orelse is_list(K)) andalso
                          (is_binary(V) orelse is_list(V)) ->
-    iolist_to_binary([K, <<": ">>, V]).
+    Line = iolist_to_binary([K, <<": ">>, V]),
+    nomatch = binary:match(Line, [<<"\r">>, <<"\n">>, <<0>>]),
+    Line.
 
 -spec method_to_int(katipo:method()) -> method_int().
 method_to_int(get)     -> ?GET;

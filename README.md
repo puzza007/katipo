@@ -305,7 +305,7 @@ options are checked and then ignored.
 
 | Option                  | Type                                | Default     | Notes                                                                               |
 |:------------------------|:------------------------------------|:------------|:------------------------------------------------------------------------------------|
-| `headers`               | `[{iodata(), iodata()}]`            | `[]`        |                                                                                     |
+| `headers`               | `[{iodata(), iodata()}]`            | `[]`        | a name or value holding a CR, LF or NUL is `bad_opts`                               |
 | `cookiejar`             | opaque (returned in response)       | `[]`        |                                                                                     |
 | `body`                  | `iodata()` \| `{file, Path}` \| `{stream, #{length => N}}` | `<<>>`      | sent with every method but `head` (an error there); a key/value list is form-encoded, `{file, Path}` is read from the file as it is sent, never held in memory, and `{stream, _}` is sent on demand (async only; see Streaming a request body). Without a `content-type` header, only POST and form bodies get `application/x-www-form-urlencoded` |
 | `connecttimeout_ms`     | `1..2147483647`                     | 30000       | [docs](https://curl.se/libcurl/c/CURLOPT_CONNECTTIMEOUT.html)                  |

@@ -2143,6 +2143,19 @@ request_header_invalid(_Config) ->
                                         {<<"X-Retry">>, 3}]}),
     {error, #{message := <<"[{headers,{invalid_header,2}}]">>}} =
         katipo:check_opts(#{headers => [{<<"a">>, <<"b">>} | bad]}),
+    %% A CR or LF would let a header add headers, or a request, of its
+    %% own, and the C port would end a header at a NUL; in a name as in a
+    %% value, given as a binary or as an iolist.
+    Bad = [{<<"X-A">>, <<"v\r\nX-Injected: yes">>}, {<<"X-A">>, <<"v\nX-B: c">>},
+           {<<"X-A">>, <<"v\r">>}, {<<"X-A">>, [<<"1">>, 0, <<"2">>]},
+           {<<"X-A\r\nX-B">>, <<"v">>}, {"X-A\0", <<"v">>}],
+    [{error, #{code := bad_opts, message := <<"[{headers,{invalid_header,2}}]">>}} =
+         katipo:req(?POOL, #{url => <<"http://192.0.2.1">>,
+                             headers => [{<<"Authorization">>, <<"Bearer s3cr3t">>}, H]})
+     || H <- Bad],
+    {error, #{code := bad_opts}} =
+        katipo_pool:start(request_header_invalid, 1,
+                          [{defaults, #{headers => [{<<"X-A">>, <<"v\r\nX-B: c">>}]}}]),
     ok.
 
 %% -- drip-server streaming tests -----------------------------------------
