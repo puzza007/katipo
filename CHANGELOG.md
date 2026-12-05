@@ -156,6 +156,12 @@ All notable changes to this project are documented here. This project follows
   does. Before, curl quietly used only the part before it, so
   `<<"http://h/a", 0, "/b">>` requested `/a`, and a password was sent cut
   short. The C port refuses such a string too.
+- A message sent to a request's `Ref` that is not one of katipo's own,
+  or a call a pool worker does not know, crashed the worker, failing
+  every request in flight on it with `worker_died`. The `Ref` is an alias
+  of the worker, so anything holding one could do it. The worker now logs
+  such a message (at warning, only its outline) and drops it, and answers an
+  unknown call `{error, unknown_call}`.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

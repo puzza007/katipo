@@ -1,8 +1,9 @@
 -module(katipo_pool_SUITE).
 
 %% Pool options that bound curl's connections: max_host_connections and
-%% maxconnects, observed through what a test server sees; and how a
-%% request is offered to a pool's workers. No httpbin server is required.
+%% maxconnects, observed through what a test server sees; how a request
+%% is offered to a pool's workers; and what a worker shrugs off. No
+%% httpbin server is required.
 
 -export([all/0]).
 -export([init_per_suite/1]).
@@ -19,6 +20,7 @@
 -export([dead_worker_passed_over/1]).
 -export([worker_death_not_resent/1]).
 -export([pool_gone_mid_admission/1]).
+-export([stray_messages_ignored/1]).
 
 -include_lib("common_test/include/ct.hrl").
 
@@ -29,7 +31,8 @@
 all() ->
     [bad_values, one_connection_per_host, two_connections_per_host,
      held_request_times_out, cap_is_per_worker, cache_evicts, cache_keeps,
-     dead_worker_passed_over, worker_death_not_resent, pool_gone_mid_admission].
+     dead_worker_passed_over, worker_death_not_resent, pool_gone_mid_admission,
+     stray_messages_ignored].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(katipo),
@@ -211,6 +214,28 @@ pool_gone_mid_admission(_Config) ->
     after
         meck:unload(wpool)
     end.
+
+%% A message to a request's Ref that is not one of katipo's, which the
+%% Ref, an alias of the worker, lets anyone send, and a call or cast the
+%% worker does not know, leave it and the request in flight on it alone.
+stray_messages_ignored(_Config) ->
+    Pool = stray_messages_ignored,
+    Self = self(),
+    {ok, _} = katipo_pool:start(Pool, 1,
+                                [{stub, fun(_) ->
+                                                Self ! {handler, self()},
+                                                receive go -> #{status => 200} end
+                                        end}]),
+    [Worker] = [whereis(W) || W <- wpool:get_workers(Pool)],
+    {ok, Ref} = katipo:async_get(Pool, <<"http://example.com/">>),
+    Handler = receive {handler, H} -> H after ?WAIT -> ct:fail(no_handler) end,
+    Ref ! {hello, Ref},
+    Ref ! binary:copy(<<"x">>, 1 bsl 20),
+    {error, unknown_call} = wpool:call(Pool, ping),
+    ok = wpool:cast(Pool, ping),
+    Handler ! go,
+    {ok, #{status := 200}} = katipo:await(Ref, ?WAIT),
+    [Worker] = [whereis(W) || W <- wpool:get_workers(Pool)].
 
 request(Server) ->
     receive {script_request, Server, _, _} -> ok after ?WAIT -> ct:fail(no_request) end.
