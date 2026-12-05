@@ -197,6 +197,16 @@ All notable changes to this project are documented here. This project follows
   come to over 2 GiB less 16 MiB encoded is `bad_opts`
   (`{request, too_large}`); a `{file, _}` or `{stream, _}` body does not
   count.
+- A pool that sets neither `maxconnects` nor `max_total_connections` no
+  longer closes idle connections it is about to use again. curl caps its
+  connection cache at four times the transfers in flight, and on curl
+  7.88 and 8.5 applies that as each request's transfer ends, so every dip
+  in concurrency closed connections the next requests opened again: at
+  16 concurrent requests, one in six opened a connection, and over TLS
+  throughput more than halved. `maxconnects` now defaults to
+  `max_total_connections`, or when that is not set either 1024 (or
+  half the port's open-file limit, if less);
+  `{maxconnects, 0}` still leaves curl's own default.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

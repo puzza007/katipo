@@ -21,6 +21,7 @@
 -export([worker_death_not_resent/1]).
 -export([pool_gone_mid_admission/1]).
 -export([stray_messages_ignored/1]).
+-export([cache_default_keeps/1]).
 
 -include_lib("common_test/include/ct.hrl").
 
@@ -32,7 +33,7 @@ all() ->
     [bad_values, one_connection_per_host, two_connections_per_host,
      held_request_times_out, cap_is_per_worker, cache_evicts, cache_keeps,
      dead_worker_passed_over, worker_death_not_resent, pool_gone_mid_admission,
-     stray_messages_ignored].
+     stray_messages_ignored, cache_default_keeps].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(katipo),
@@ -128,15 +129,31 @@ cache_evicts(_Config) ->
 cache_keeps(_Config) ->
     1 = connections_to_a(cache_keeps, [{maxconnects, 2}]).
 
+%% With maxconnects unset, A's connection outlasts requests to five other
+%% hosts in between. curl's own cache, four times the transfers in flight,
+%% would hold only four connections here, and curl 7.88 and 8.5 would
+%% close A's.
+cache_default_keeps(_Config) ->
+    1 = connections_to_a(cache_default_keeps, [], 5).
+
 connections_to_a(Pool, PoolOpts) ->
+    connections_to_a(Pool, PoolOpts, 1).
+
+%% Requests to A, then to Others other hosts, then to A again: how many
+%% connections A saw.
+connections_to_a(Pool, PoolOpts, Others) ->
     {ok, _} = katipo_pool:start(Pool, 1, PoolOpts),
     {ok, A, PortA} = katipo_script_server:start([keepalive, keepalive]),
-    {ok, _B, PortB} = katipo_script_server:start([keepalive]),
+    Servers = [katipo_script_server:start([keepalive]) || _ <- lists:seq(1, Others)],
+    Ports = [P || {ok, _, P} <- Servers],
+    Others = length(Ports),
     [begin
          {ok, #{status := 200}} = katipo:get(Pool, katipo_script_server:url(P)),
          timer:sleep(5)
-     end || P <- [PortA, PortB, PortA]],
-    length([x || {script_connection, Server} <- flush(), Server =:= A]).
+     end || P <- [PortA] ++ Ports ++ [PortA]],
+    N = length([x || {script_connection, Server} <- flush(), Server =:= A]),
+    [katipo_script_server:stop(S) || S <- [A | [Pid || {ok, Pid, _} <- Servers]]],
+    N.
 
 %% A worker not running under its name -- dead, or restarting -- never
 %% got the request, so another worker is given it, sync or async, whether

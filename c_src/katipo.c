@@ -37,6 +37,11 @@
  * and the frame length is 32 bits; the slack covers the term. */
 #define MAX_BUFFERED_BODY ((size_t)UINT32_MAX - 16 * 1024 * 1024)
 
+/* CURLMOPT_MAXCONNECTS when the pool sets neither it nor
+ * max_total_connections: more connections than a worker usually has open,
+ * or half the open-file limit if that is less. */
+#define DEFAULT_MAXCONNECTS 1024L
+
 #define K_CURLOPT_CONNECTTIMEOUT_MS 5
 #define K_CURLOPT_FOLLOWLOCATION 6
 #define K_CURLOPT_SSL_VERIFYHOST 7
@@ -2266,6 +2271,9 @@ int main(int argc, char **argv) {
   int option_index = 0;
   int c;
   long pipelining = 0;
+  long max_total_connections = 0;
+  long maxconnects = -1; /* unset */
+  long default_maxconnects = DEFAULT_MAXCONNECTS;
 
   struct option long_options[] = {
     { "pipelining", required_argument, 0, 'p' },
@@ -2282,9 +2290,15 @@ int main(int argc, char **argv) {
    * LONG_MAX causing malloc to fail with ENOMEM. */
   {
     struct rlimit rl;
-    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 1048576) {
-      rl.rlim_cur = 1048576;
-      setrlimit(RLIMIT_NOFILE, &rl);
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+      if (rl.rlim_cur > 1048576) {
+        rl.rlim_cur = 1048576;
+        setrlimit(RLIMIT_NOFILE, &rl);
+      }
+      /* Idle connections kept are open files: leave half for the rest. */
+      if (rl.rlim_cur / 2 < (rlim_t)default_maxconnects) {
+        default_maxconnects = (long)(rl.rlim_cur / 2);
+      }
     }
   }
 
@@ -2303,8 +2317,9 @@ int main(int argc, char **argv) {
         curl_multi_setopt(global.multi, CURLMOPT_PIPELINING, pipelining);
         break;
       case 'c':
+        max_total_connections = strtol(optarg, NULL, 10);
         curl_multi_setopt(global.multi, CURLMOPT_MAX_TOTAL_CONNECTIONS,
-                          strtol(optarg, NULL, 10));
+                          max_total_connections);
         break;
 #if LIBCURL_VERSION_NUM >= 0x074300 /* 7.67.0 */
       case 's':
@@ -2313,11 +2328,10 @@ int main(int argc, char **argv) {
         break;
 #endif
       case 'm':
-        /* Size it above peak concurrent connections, or leave it unset: an
-         * undersized cache defeats reuse, and the churn leaves half-closed
-         * sockets faster than curl reaps them. */
-        curl_multi_setopt(global.multi, CURLMOPT_MAXCONNECTS,
-                          strtol(optarg, NULL, 10));
+        /* Size it above peak concurrent connections: an undersized cache
+         * defeats reuse, and the churn leaves half-closed sockets faster
+         * than curl reaps them. 0 is curl's own default (see below). */
+        maxconnects = strtol(optarg, NULL, 10);
         break;
       case 'h':
         curl_multi_setopt(global.multi, CURLMOPT_MAX_HOST_CONNECTIONS,
@@ -2327,6 +2341,18 @@ int main(int argc, char **argv) {
         errx(2, "Unknown option '%c'\n", c);
     }
   }
+
+  /* Left unset, curl (7.88 and 8.5 at least; 8.23 does not) caps its
+   * connection cache at four times the transfers in the multi handle at
+   * that moment. Each request is a transfer that comes and goes, so every
+   * dip in concurrency closes idle connections the next requests then
+   * reopen: a sixth of all requests at 16 concurrent, over TLS each with a
+   * new handshake. Keep as many as may be open at once instead. */
+  if (maxconnects < 0) {
+    maxconnects = max_total_connections > 0 ? max_total_connections
+                                            : default_maxconnects;
+  }
+  curl_multi_setopt(global.multi, CURLMOPT_MAXCONNECTS, maxconnects);
 
   erlang_init(&global);
 
