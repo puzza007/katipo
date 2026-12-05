@@ -52,6 +52,7 @@
 -export([chunked_bodies/1]).
 -export([max_body_size/1]).
 -export([header_values_made_safe/1]).
+-export([encoded_response/1]).
 -export([handler_exits/1]).
 -export([handler_killed_with_pool/1]).
 -export([handler_mailbox/1]).
@@ -74,7 +75,7 @@ unit() ->
      head_has_no_body, streamed_response, stream_window, streamed_request_body,
      streamed_request_length, file_body, timeout, cancel, retried, overload,
      handler_crash, bad_response, bad_stub, chunked_bodies, max_body_size,
-     header_values_made_safe, handler_exits, handler_killed_with_pool,
+     header_values_made_safe, encoded_response, handler_exits, handler_killed_with_pool,
      handler_mailbox, unknown_transfers_ignored].
 
 init_per_suite(Config) ->
@@ -552,6 +553,60 @@ header_values_made_safe(_Config) ->
     stub(?FUNCTION_NAME, fun(_) -> #{status => 200, headers => [{<<"X">>, <<"a\r\nb", 0, "c">>}]} end),
     {ok, #{headers := [{<<"X">>, <<"a  b c">>}]}} =
         katipo:get(?FUNCTION_NAME, <<"http://example.com/">>).
+
+%% A response body in a content coding is decoded, as curl decodes it,
+%% and its Content-Encoding and Content-Length dropped by the worker: each
+%% coding named, last applied first, deflate with a zlib header or
+%% without, buffered or streamed, and counted for max_body_size once
+%% decoded. With decode => false, or for a HEAD, it is left as it is. A
+%% coding curl may not know, or a body that is not in its coding, fails
+%% the request.
+encoded_response(_Config) ->
+    Body = <<"hello, hello, hello">>,
+    stub(?FUNCTION_NAME,
+         fun(#{url := <<"http://h/", Coding/binary>>}) ->
+                 Encoded = case Coding of
+                               <<"gzip">> -> zlib:gzip(Body);
+                               <<"x-gzip">> -> zlib:gzip(Body);
+                               <<"deflate">> -> zlib:compress(Body);
+                               <<"raw">> -> zlib:zip(Body);
+                               <<"both">> -> zlib:gzip(zlib:compress(Body));
+                               <<"empty">> -> zlib:gzip(<<>>);
+                               <<"none">> -> <<>>;
+                               _ -> Body
+                           end,
+                 Named = case Coding of
+                             <<"raw">> -> <<"deflate">>;
+                             <<"both">> -> <<"Deflate, identity,gzip">>;
+                             <<"empty">> -> <<"gzip">>;
+                             <<"none">> -> <<"gzip">>;
+                             <<"bad">> -> <<"gzip">>;
+                             _ -> Coding
+                         end,
+                 #{status => 200, body => Encoded,
+                   headers => [{<<"Content-Encoding">>, Named},
+                               {<<"Content-Length">>, integer_to_binary(byte_size(Encoded))},
+                               {<<"X">>, <<"y">>}]}
+         end),
+    Get = fun(Coding, Opts) ->
+                  katipo:get(?FUNCTION_NAME, <<"http://h/", Coding/binary>>, Opts)
+          end,
+    [{ok, #{headers := [{<<"X">>, <<"y">>}], body := Body}} = Get(C, #{})
+     || C <- [<<"gzip">>, <<"x-gzip">>, <<"deflate">>, <<"raw">>, <<"both">>, <<"identity">>]],
+    [{ok, #{headers := [{<<"X">>, <<"y">>}], body := <<>>}} = Get(C, #{})
+     || C <- [<<"empty">>, <<"none">>]],
+    Gzip = zlib:gzip(Body),
+    {ok, #{headers := [_, _, _], body := Gzip}} = Get(<<"gzip">>, #{decode => false}),
+    {ok, #{headers := [_, _, _], body := <<>>}} =
+        katipo:head(?FUNCTION_NAME, <<"http://h/gzip">>),
+    {ok, Ref} = katipo:async_get(?FUNCTION_NAME, <<"http://h/gzip">>, #{stream => true}),
+    {katipo_headers, Ref, #{headers := [{<<"X">>, <<"y">>}]}} = next(),
+    [Body] = chunks(Ref, []),
+    {error, #{code := filesize_exceeded}} =
+        Get(<<"gzip">>, #{max_body_size => byte_size(Body) - 1}),
+    {error, #{code := bad_content_encoding, message := <<"Unrecognized", _/binary>>}} =
+        Get(<<"br">>, #{}),
+    {error, #{code := bad_content_encoding}} = Get(<<"bad">>, #{}).
 
 %% A Handler that ends without answering fails its request, however it
 %% ends: by exiting, even normally, or killed.

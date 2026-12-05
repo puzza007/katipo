@@ -9,7 +9,8 @@
 %% is the worker's own code, so a stub pool behaves as a real one would.
 %% Of what curl itself does, it does what shows in the request a server
 %% gets or the response a caller gets: the headers it would not send or
-%% would add, max_body_size, and header values made safe.
+%% would add, the body's content coding decoded, max_body_size, and
+%% header values made safe.
 %%
 %% Each transfer is two processes. One, linked to the stub, speaks for the
 %% port: it collects the request's body, and gives the response, to the
@@ -201,10 +202,22 @@ respond(To, Id, _Method, _CookieJar, _Opts, {error, Code, Message})
     fail(To, Id, Code, Message);
 respond(To, Id, Method, CookieJar, Opts, Response = #{status := Status})
   when is_integer(Status), Status >= 100, Status =< 599 ->
-    {Lines, Chunks} = try {lines(Status, maps:get(headers, Response, [])),
-                           chunks(Method, maps:get(body, Response, <<>>))}
-                      catch error:_ -> exit({bad_stub_response, Response})
-                      end,
+    Headers = maps:get(headers, Response, []),
+    {Lines, Encoded} = try {lines(Status, Headers),
+                            chunks(Method, maps:get(body, Response, <<>>))}
+                       catch error:_ -> exit({bad_stub_response, Response})
+                       end,
+    case decode(Method, Status, Opts, Headers, Encoded) of
+        {ok, Chunks} ->
+            deliver(To, Id, {Status, Lines, CookieJar}, Opts, Chunks);
+        {error, Message} ->
+            fail(To, Id, bad_content_encoding, Message)
+    end;
+respond(_To, _Id, _Method, _CookieJar, _Opts, Response) ->
+    exit({bad_stub_response, Response}).
+
+%% A response's head and its body, as the caller is to have it.
+deliver(To, Id, Head = {Status, Lines, CookieJar}, Opts, Chunks) ->
     Max = proplists:get_value(?MAX_BODY_SIZE, Opts),
     case {too_large(iolist_size(Chunks), Max), proplists:get_value(?STREAM, Opts)} of
         {true, _} ->
@@ -212,13 +225,51 @@ respond(To, Id, Method, CookieJar, Opts, Response = #{status := Status})
                  iolist_to_binary(io_lib:format("Response body exceeds max_body_size (~b bytes)",
                                                 [Max])));
         {false, ?STREAM_TRUE} ->
-            stream(To, Id, {Status, Lines, CookieJar}, Chunks,
-                   proplists:get_value(?STREAM_WINDOW, Opts), false);
+            stream(To, Id, Head, Chunks, proplists:get_value(?STREAM_WINDOW, Opts), false);
         {false, _} ->
             send(To, {ok, {Id, {Status, Lines, CookieJar, iolist_to_binary(Chunks), []}}})
+    end.
+
+%% curl decodes the body of a response to a request with decode, as the
+%% worker has it (katipo_worker:decoded/1), and of a status that has one:
+%% each content coding the response names, last applied first. It knows
+%% gzip, deflate (with a zlib header or without) and identity, and fails
+%% the request on any other, as a curl built without that coding does, or
+%% on a body that is not what its coding says. An empty body is not
+%% decoded at all, as curl's decoder never sees a byte. A decoded body is
+%% one chunk, as curl may deliver it in any pieces.
+decode(Method, Status, Opts, Headers, Chunks)
+  when Method =/= head, Status =/= 204, Status =/= 304 ->
+    case {proplists:get_value(?DECODE, Opts), codings(Headers), iolist_to_binary(Chunks)} of
+        {?DECODE_TRUE, Codings, Encoded} when Codings =/= [], Encoded =/= <<>> ->
+            try lists:foldr(fun decode_coding/2, Encoded, Codings) of
+                <<>> -> {ok, []};
+                Body -> {ok, [Body]}
+            catch
+                error:{unknown_coding, Coding} ->
+                    {error, <<"Unrecognized content encoding type: ", Coding/binary>>};
+                error:_ ->
+                    {error, <<"Error while processing content unencoding">>}
+            end;
+        _ ->
+            {ok, Chunks}
     end;
-respond(_To, _Id, _Method, _CookieJar, _Opts, Response) ->
-    exit({bad_stub_response, Response}).
+decode(_Method, _Status, _Opts, _Headers, Chunks) ->
+    {ok, Chunks}.
+
+codings(Headers) ->
+    [katipo_req:ascii_lowercase(C)
+     || {K, V} <- Headers, katipo_req:header_name(K) =:= <<"content-encoding">>,
+        C <- binary:split(iolist_to_binary(V), [<<",">>, <<" ">>, <<"\t">>], [global, trim_all])].
+
+decode_coding(<<"identity">>, Body) -> Body;
+decode_coding(<<"gzip">>, Body) -> zlib:gunzip(Body);
+decode_coding(<<"x-gzip">>, Body) -> zlib:gunzip(Body);
+decode_coding(<<"deflate">>, Body) ->
+    try zlib:uncompress(Body)
+    catch error:_ -> zlib:unzip(Body)
+    end;
+decode_coding(Coding, _Body) -> error({unknown_coding, Coding}).
 
 %% The header lines the port would give: the status line, then each
 %% header, with CR, LF and NUL replaced with a space, as the port does.

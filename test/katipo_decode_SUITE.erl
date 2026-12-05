@@ -146,20 +146,23 @@ not_decoded_limit(Config) ->
     {error, #{code := filesize_exceeded}} =
         katipo:get(Pool, katipo_script_server:url(Port2), #{decode => false, max_body_size => 1000}).
 
-%% A stub pool's response is taken as one curl would have decoded, unless
-%% decode is false.
+%% A stub pool decodes a response's body as curl would, unless decode is
+%% false.
 stub(Config) ->
     Pool = ?config(pool, Config),
     ok = katipo_pool:stop(Pool),
+    Gzip = zlib:gzip(<<"abc">>),
     {ok, _} = katipo_pool:start(Pool, 1,
                                 [{stub, fun(_) ->
-                                                #{status => 200, body => <<"abc">>,
-                                                  headers => [{<<"Content-Encoding">>, <<"br">>},
+                                                #{status => 200, body => Gzip,
+                                                  headers => [{<<"Content-Encoding">>, <<"gzip">>},
                                                               {<<"Content-Length">>, <<"2">>},
                                                               {<<"X">>, <<"y">>}]}
                                         end}]),
-    {ok, #{headers := [{<<"X">>, <<"y">>}]}} = katipo:get(Pool, <<"http://h/">>),
-    {ok, #{headers := [_, _, _]}} = katipo:get(Pool, <<"http://h/">>, #{decode => false}).
+    {ok, #{headers := [{<<"X">>, <<"y">>}], body := <<"abc">>}} =
+        katipo:get(Pool, <<"http://h/">>),
+    {ok, #{headers := [_, _, _], body := Gzip}} =
+        katipo:get(Pool, <<"http://h/">>, #{decode => false}).
 
 chunks(Ref, Acc) ->
     receive

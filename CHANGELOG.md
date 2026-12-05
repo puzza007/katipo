@@ -17,7 +17,10 @@ All notable changes to this project are documented here. This project follows
   timeouts, `cancel/2`, retries, streaming in both directions and flow
   control work as on a real pool. A `Handler` that raises, exits or
   answers what is not a response fails its request with the new error
-  code `stub_failed`.
+  code `stub_failed`. A response body in the `gzip`, `deflate` or
+  `identity` coding its `content-encoding` names is decoded, as curl
+  decodes it, unless the request has `decode => false`; any other coding
+  fails the request with `bad_content_encoding`.
 - The `{defaults, Opts}` pool option gives every request on the pool
   default options and a `base_url` that a relative `url` is resolved
   against, so `url` is now optional in `request()` and `sync_request()`.

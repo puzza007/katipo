@@ -293,13 +293,17 @@ the reason as the error's message.
 Of what curl itself does, the stub does what shows in a request or a
 response: a header with a blank value is not sent, a POST is given
 `Content-Type: application/x-www-form-urlencoded` unless it names its
-own, a `body` over `max_body_size` fails before any of the response is
-given, as one with a `Content-Length` does, a `{file, Path}` body must be
-a regular file, and CR, LF and NUL in response header values become
-spaces. It does not follow redirects, authenticate, or act on the
-connection, TLS, proxy, DNS or `low_speed_*` options. The response's
-`cookiejar` is the request's, its metrics are empty, and the curl-multi
-options are checked and then ignored.
+own, a `body` in the `gzip`, `deflate` or `identity` coding its
+`content-encoding` names is decoded unless the request has `decode =>
+false` (any other coding fails with `bad_content_encoding`, as with a
+curl built without it), a `body` over `max_body_size`, once decoded,
+fails before any of the response is given, as one with a
+`Content-Length` does, a `{file, Path}` body must be a regular file, and
+CR, LF and NUL in response header values become spaces. It does not
+follow redirects, authenticate, or act on the connection, TLS, proxy,
+DNS or `low_speed_*` options. The response's `cookiejar` is the
+request's, its metrics are empty, and the curl-multi options are checked
+and then ignored.
 
 ## Request options
 
