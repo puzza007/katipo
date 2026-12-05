@@ -693,6 +693,31 @@ too large for `rbuf`, and an empty one, read 1, 3 and then as many bytes
 at a time as fit, with an `EINTR`, a spurious `EAGAIN` and a budget of 2
 reads.
 
+### The transfer hash: any sequence of transfers
+
+`ConnIndex/Model.lean` transcribes `ref_bucket`, `hash_conn`,
+`resize_buckets`, `register_conn`, `unlink_conn` and `find_conn` as of
+bb728ae ("perf: find a transfer by hashing its ref"), and the
+`active_conns` list they replaced. A bucket's chain is a list, head
+first; a transfer is its pointer, pid and ref; `ei_cmp_refs` equality is
+`refEq` (same node and creation, id words equal once trailing zeros are
+dropped). The table is proved against any bucket function that keeps
+below the bucket count and sends `refEq` refs to one bucket (`Hash`), and
+the shipped FNV-1a `refBucket` is proved to be one.
+
+| theorem | says |
+|---|---|
+| `refEq_is_ei_cmp_refs` | `refEq` is `ei_cmp_refs`'s reading: words past the shorter `len` compared as zeros |
+| `same_bucket`, `bucket_in_range` | `ref_bucket` sends refs `ei_cmp_refs` finds equal to one bucket, whatever their `len`, and stays in range |
+| `table_is_list` | after any registrations and frees, the buckets hold exactly the old list's transfers, each once and in its own ref's bucket, and `nconns` counts them and never exceeds `nbuckets` |
+| `resize_keeps` | `resize_buckets` keeps every transfer, once, each in its ref's new bucket |
+| `lookup_sound`, `lookup_complete` | `find_conn` returns only a live transfer with that `{pid, ref}`, and finds one whenever one is live |
+| `lookup_agrees`, `shipped_lookup_agrees` | while live `{pid, ref}`s are distinct, `find_conn` answers every lookup as the list did |
+| `lookup_exact`, `lookup_none` | so it returns exactly the transfer registered with that identity and not yet freed, and nothing for one that was |
+
+`refBucket` is checked against `ref_bucket` compiled with gcc on four refs
+(`#guard`s in `ConnIndex/Statements.lean`).
+
 ## Trace validation
 
 ```sh
@@ -804,6 +829,14 @@ as separate attempts (`KatipoSpillover.tla` models it).
   is without `EV_ET`); `size_t` is 64 bits, so `(size_t)len + 4` cannot
   wrap; `dispatch_frame` and what it calls neither read stdin nor touch
   `rbuf` or `fbuf`. Lengths are `Nat` in the model.
+
+- The transfer hash: `ei_cmp_refs` and `ei_cmp_pids` as read from
+  erl_interface 5.5.2.3 (`src/misc/ei_cmp_nc.c`), and `ei_decode_ref`
+  never giving `len` above 5; `ConnInfo` pointers of live transfers are
+  distinct; `size_t` is 64 bits; `xcalloc` exits rather than fail.
+  `lookup_agrees` needs live `{pid, ref}`s to be distinct, which Erlang's
+  fresh ref per request gives: with duplicates the table and the list
+  could each return a different one of them.
 
 If you change the worker dispatch/delivery logic or the C flow-control path,
 update the matching spec and Lean transcription and re-run everything above.
