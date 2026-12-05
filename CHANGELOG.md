@@ -105,6 +105,13 @@ All notable changes to this project are documented here. This project follows
   `{error, map()}`.
 
 ### Changed
+- On Linux the C port is now built hardened whatever the compiler's
+  defaults: with `-fstack-protector-strong`, `-fstack-clash-protection`
+  where the compiler has it, `-D_FORTIFY_SOURCE=3` (2 on compilers older
+  than gcc 12) when optimising, and linked as a PIE with full RELRO
+  (`-Wl,-z,relro,-z,now`); Debian's gcc, for one, gave it only PIE and
+  partial RELRO. `COVERAGE=1` and `SANITIZE=1` builds leave out
+  `_FORTIFY_SOURCE`.
 - A decoded response no longer has the `content-encoding` header, nor the
   `content-length` of its encoded body, so its headers describe the body
   it has and a decompression step after katipo does not decode it again.

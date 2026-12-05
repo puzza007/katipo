@@ -61,6 +61,37 @@ ifdef SANITIZE
 	LDFLAGS += -fsanitize=address
 endif
 
+# Hardening on Linux, where it otherwise depends on how the distribution
+# built its compiler: Ubuntu's gcc turns most of this on by default,
+# Debian's gcc and clang leave much of it out, and the port parses every
+# response a server sends. The stack protector and, where the compiler has
+# it, stack clash protection guard the stack; -pie lets ASLR move the port
+# itself; -z relro and -z now make the GOT read-only once it has started.
+#
+# cc_accepts says whether $(CC) builds and links a trivial program with the
+# given flags and no warning. It links rather than only preprocessing, as
+# CC may carry linker flags (-Wl,..., -no-pie), which clang warns are
+# unused when it does not link.
+cc_accepts = $(shell printf 'int main(void) { return 0; }\n' | $(CC) $(1) -Werror -x c - -o /dev/null 2>/dev/null && echo y)
+ifeq ($(UNAME_SYS), Linux)
+	CFLAGS += -fstack-protector-strong
+	ifneq ($(call cc_accepts,-fstack-clash-protection),)
+		CFLAGS += -fstack-clash-protection
+	endif
+	LDFLAGS += -pie -Wl,-z,relro,-z,now
+	# _FORTIFY_SOURCE only works when optimising (glibc warns otherwise,
+	# and COVERAGE=1 builds with -O0) and gets in AddressSanitizer's way
+	# (SANITIZE=1). CFLAGS' last -O is read from its unexpanded value:
+	# expanding it here would run the erl lookups above on every make,
+	# clean included. Level 3 needs gcc 12 or clang 9; glibc warns that an
+	# older compiler gets level 2, so ask for that one there. -U first, as
+	# the compiler may already define it with another level.
+	ifneq ($(if $(SANITIZE),,$(filter-out -O0,$(lastword $(filter -O%,$(value CFLAGS))))),)
+		FORTIFY_LEVEL := $(if $(call cc_accepts,-O2 -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -include stdio.h),3,2)
+		CPPFLAGS += -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=$(FORTIFY_LEVEL)
+	endif
+endif
+
 # Add curl include path from curl-config
 CFLAGS += $(shell $(CURL_CONFIG) --cflags)
 
