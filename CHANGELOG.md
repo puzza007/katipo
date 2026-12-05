@@ -179,6 +179,11 @@ All notable changes to this project are documented here. This project follows
   while the request was being made does with `no_workers`, left its
   OpenTelemetry span open. It is now ended before the exception goes on
   to the caller.
+- The C port did not check every allocation. Out of memory, a request
+  body whose buffer could not be had was given to curl as none of a
+  non-zero size, and curl would then have read the body from the port's
+  standard input, which is the pipe from Erlang. The port now exits on
+  any failed allocation, which its worker takes as any port death.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a
