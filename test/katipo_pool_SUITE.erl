@@ -49,7 +49,11 @@ bad_values(_Config) ->
     [{error, #{code := bad_opts}} = katipo_pool:start(bad_values, 1, [{Opt, V}])
      || Opt <- [max_host_connections, maxconnects], V <- [-1, 1.5, foo, 2147483648]],
     {error, #{code := bad_opts}} = katipo_pool:start(bad_values, 1, [maxconnects]),
-    {ok, _} = katipo_pool:start(bad_values, 1, [{max_host_connections, 0}, {maxconnects, 0}]).
+    {ok, _} = katipo_pool:start(bad_values, 1, [{max_host_connections, 0}, {maxconnects, 0}]),
+    %% A pool of no workers could take no request: each would raise.
+    [{'EXIT', {function_clause, [{katipo_pool, start, _, _} | _]}} =
+         (catch katipo_pool:start(no_workers, Size)) || Size <- [0, -1, 1.0]],
+    undefined = whereis(no_workers).
 
 %% With one connection allowed to the host, a second request waits for the
 %% first, which the server never answers, to time out before it is sent.

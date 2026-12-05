@@ -168,6 +168,10 @@ All notable changes to this project are documented here. This project follows
   `bad_opts` as `{Option, invalid}`, without its value, as headers
   already were: such errors are usually logged, and a string given where
   a binary is wanted is an easy mistake to make with a password.
+- `katipo_pool:start/2,3` with a size of 0 started a pool with no
+  workers, on which every request raised `badarg`; a negative size failed
+  inside `wpool`. A size that is not a positive integer now fails with
+  `function_clause`, as a size that is not an integer did.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a
