@@ -137,6 +137,9 @@ All notable changes to this project are documented here. This project follows
   form is named as the `body` option, where before `check_opts` passed it
   and the request failed in the C port, and a form with a pair that is
   not a key and value no longer crashes the caller.
+- The C port ignores `SIGPIPE` once, and where curl resolves names
+  asynchronously sets `CURLOPT_NOSIGNAL`, so curl no longer swaps signal
+  handlers around each call it makes for a transfer.
 
 ### Fixed
 - A request taken by a worker that then died could be sent again by

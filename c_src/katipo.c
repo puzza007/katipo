@@ -22,6 +22,7 @@
 #include <string.h>
 #include <strings.h>
 #include <stdarg.h>
+#include <signal.h>
 #include <ei.h>
 #include <curl/curl.h>
 
@@ -1552,6 +1553,13 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
   curl_easy_setopt(conn->easy, CURLOPT_VERBOSE, eopts.curlopt_verbose);
   curl_easy_setopt(conn->easy, CURLOPT_ERRORBUFFER, conn->error);
   curl_easy_setopt(conn->easy, CURLOPT_PRIVATE, conn);
+  /* SIGPIPE is ignored for the whole port (main), so curl need not swap
+   * in its own handler around every call it makes for the transfer. Only
+   * with an asynchronous resolver: the synchronous one times a lookup out
+   * with SIGALRM, which this would turn off. */
+  if (global->ver->features & CURL_VERSION_ASYNCHDNS) {
+    curl_easy_setopt(conn->easy, CURLOPT_NOSIGNAL, 1L);
+  }
   /* decode: curl asks for every encoding it can decode, and decodes the
    * body; otherwise the body is as the server sent it, and any
    * Accept-Encoding is the caller's own. */
@@ -2283,6 +2291,11 @@ int main(int argc, char **argv) {
     { "max-host-connections", required_argument, 0, 'h' },
     { 0, 0, 0, 0 }
   };
+
+  /* A write to a connection the peer has closed must fail with EPIPE, not
+   * kill the port: curl leaves SIGPIPE to the application under
+   * CURLOPT_NOSIGNAL. */
+  signal(SIGPIPE, SIG_IGN);
 
   /* Cap RLIMIT_NOFILE to prevent ei_init() failure.
    * ei_init() calls sysconf(_SC_OPEN_MAX) and allocates a tracking structure
