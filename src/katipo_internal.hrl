@@ -154,6 +154,33 @@
 -define(STREAM_FALSE, 0).
 -define(STREAM_WINDOW_UNLIMITED, -1).
 
+%% The C port's defaults for the integer options: handle_frame's EasyOpts
+%% initializer in c_src/katipo.c, where a field it does not name is 0, and
+%% ?CURLAUTH_UNDEFINED leaves http_auth as it is. A command leaves out an
+%% option at its default, and katipo_stub reads one left out as its
+%% default. katipo_wire_SUITE checks this against the C source.
+-define(PORT_DEFAULTS,
+        #{?CONNECTTIMEOUT_MS => ?DEFAULT_REQ_TIMEOUT,
+          ?FOLLOWLOCATION => ?FOLLOWLOCATION_FALSE,
+          ?SSL_VERIFYHOST => ?SSL_VERIFYHOST_TRUE,
+          ?SSL_VERIFYPEER => ?SSL_VERIFYPEER_TRUE,
+          ?TIMEOUT_MS => ?DEFAULT_REQ_TIMEOUT,
+          ?MAXREDIRS => 9,
+          ?HTTP_AUTH => ?CURLAUTH_UNDEFINED,
+          ?TCP_FASTOPEN => ?TCP_FASTOPEN_FALSE,
+          ?HTTP_VERSION => ?CURL_HTTP_VERSION_NONE,
+          ?SSLVERSION => ?CURL_SSLVERSION_DEFAULT,
+          ?VERBOSE => ?VERBOSE_FALSE,
+          ?DNS_CACHE_TIMEOUT => 60,
+          ?CA_CACHE_TIMEOUT => 86400,
+          ?PIPEWAIT => ?PIPEWAIT_TRUE,
+          ?STREAM => ?STREAM_FALSE,
+          ?STREAM_WINDOW => ?STREAM_WINDOW_UNLIMITED,
+          ?LOW_SPEED_LIMIT => 0,
+          ?LOW_SPEED_TIME => 0,
+          ?MAX_BODY_SIZE => -1,
+          ?DECODE => ?DECODE_TRUE}).
+
 %% CURLOPT_HTTP_VERSION values
 -define(CURL_HTTP_VERSION_NONE, 0).
 -define(CURL_HTTP_VERSION_1_0, 1).

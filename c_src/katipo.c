@@ -2232,6 +2232,8 @@ static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
     goto cleanup;
   }
 
+  /* Erlang leaves out an option at its default here, so keep
+   * ?PORT_DEFAULTS (src/katipo_internal.hrl) in step. */
   eopts = (EasyOpts){
       .curlopt_connecttimeout_ms = 30000,
       .curlopt_ssl_verifyhost = 2,

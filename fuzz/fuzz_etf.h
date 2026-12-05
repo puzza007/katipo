@@ -153,65 +153,78 @@ static const struct { long id; int kind; } opts[] = {
 
 /* Encodes the option list; returns the stream window the port should
  * start the request with (-1 for unbounded). The port keeps it whether or
- * not the request streams. */
+ * not the request streams. katipo_worker leaves out an option at the
+ * port's default, so any option may be left out here, and the list may be
+ * empty: the port then applies its own default. */
 static long encode_opts(ei_x_buff *x, FuzzInput *in) {
   long window = -1;
+  ei_x_buff list;
+  int n = 0;
 
-  FUZZ_ASSERT(ei_x_encode_list_header(x, NUM_OPTS) == 0);
+  FUZZ_ASSERT(ei_x_new(&list) == 0);
   for (size_t i = 0; i < NUM_OPTS; i++) {
     uint8_t pick = fi_u8(in);
-    FUZZ_ASSERT(ei_x_encode_tuple_header(x, 2) == 0);
-    encode_int(x, 0, (uint64_t)opts[i].id);
+    if (pick & 0x80) {
+      continue;
+    }
+    n++;
+    FUZZ_ASSERT(ei_x_encode_tuple_header(&list, 2) == 0);
+    encode_int(&list, 0, (uint64_t)opts[i].id);
     switch (opts[i].kind) {
     case INT_POS:
-      encode_int(x, 0, pos_int(in));
+      encode_int(&list, 0, pos_int(in));
       break;
     case INT_BOOL:
-      encode_int(x, 0, pick & 1);
+      encode_int(&list, 0, pick & 1);
       break;
     case INT_VERIFYHOST:
-      encode_int(x, 0, (pick & 1) ? 2 : 0);
+      encode_int(&list, 0, (pick & 1) ? 2 : 0);
       break;
     case INT_GE_M1:
       if (pick & 1) {
-        encode_int(x, 1, 1);
+        encode_int(&list, 1, 1);
       } else {
-        encode_int(x, 0, pos_int(in) - 1);
+        encode_int(&list, 0, pos_int(in) - 1);
       }
       break;
     case INT_AUTH:
-      encode_int(x, 0, K_CURLAUTH_BASIC + pick % 5);
+      encode_int(&list, 0, K_CURLAUTH_BASIC + pick % 5);
       break;
     case INT_HTTPVER:
       /* none, 1.0, 1.1, 2, 2tls, 2 prior knowledge (and 3, 30). */
-      encode_int(x, 0, (uint64_t[]){0, 1, 2, 3, 4, 5, 30}[pick % 7]);
+      encode_int(&list, 0, (uint64_t[]){0, 1, 2, 3, 4, 5, 30}[pick % 7]);
       break;
     case INT_SSLVER:
-      encode_int(x, 0, pick % 8);
+      encode_int(&list, 0, pick % 8);
       break;
     case INT_WINDOW:
       if (pick & 1) {
-        encode_int(x, 1, 1);
+        encode_int(&list, 1, 1);
         window = -1;
       } else {
         uint64_t w = pos_int(in);
-        encode_int(x, 0, w);
+        encode_int(&list, 0, w);
         window = w > LONG_MAX ? -2 : (long)w;
       }
       break;
     case STR_OR_UNDEF:
     case BIN_OR_UNDEF:
       if (!(pick & 1)) {
-        FUZZ_ASSERT(ei_x_encode_atom(x, "undefined") == 0);
+        FUZZ_ASSERT(ei_x_encode_atom(&list, "undefined") == 0);
       } else if (opts[i].kind == STR_OR_UNDEF) {
-        encode_str(x, in);
+        encode_str(&list, in);
       } else {
-        encode_bin(x, in);
+        encode_bin(&list, in);
       }
       break;
     }
   }
+  if (n > 0) {
+    FUZZ_ASSERT(ei_x_encode_list_header(x, n) == 0);
+    FUZZ_ASSERT(ei_x_append_buf(x, list.buff, list.index) == 0);
+  }
   FUZZ_ASSERT(ei_x_encode_empty_list(x) == 0);
+  ei_x_free(&list);
   return window;
 }
 

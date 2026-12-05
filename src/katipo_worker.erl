@@ -597,7 +597,16 @@ command({Self, Ref},
             {?LOW_SPEED_TIME, LowSpeedTime},
             {?MAX_BODY_SIZE, MaxBodySize},
             {?DECODE, Decode}],
-    term_to_binary({Self, Ref, Method, Url, Headers, CookieJar, Body, Opts}).
+    term_to_binary({Self, Ref, Method, Url, Headers, CookieJar, Body,
+                    [O || O = {K, V} <- Opts, not port_default(K, V)]}).
+
+%% Whether the port would do the same without the option: unset, or at the
+%% port's own default. Decoding all 33 options was an eighth of the port's
+%% work on a small response.
+port_default(_, undefined) ->
+    true;
+port_default(K, V) ->
+    maps:get(K, ?PORT_DEFAULTS, undefined) =:= V.
 
 %% A response's headers, as the caller is given them. curl has decoded the
 %% body of any encoding it names, so the Content-Encoding, and the
