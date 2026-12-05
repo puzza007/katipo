@@ -87,6 +87,11 @@ request, `async_*` returns the error itself (`worker_died`, `overload` or
 `admission_timeout`) and sends nothing. The one gap: a worker killed with
 `exit(Pid, kill)` sends nothing, so keep a timeout on the wait.
 
+A request goes on to another worker only from one that is full or not
+running. One whose worker dies after taking it, sync or async, fails with
+`worker_died` rather than be given to another worker, which would send it
+again.
+
 ## Streaming
 
 `stream => true` delivers the body as it arrives instead of buffering it.

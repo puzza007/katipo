@@ -486,12 +486,14 @@ call_worker(PoolName, Req) ->
     end.
 
 %% The admission entry point for both request kinds: one wpool attempt,
-%% then spillover across the remaining workers if the picked one is full.
-%% A worker dying with the first call in flight (typically its C port died)
-%% is converted into the shared {error, worker_died} contract. Config
-%% errors such as wpool's bare `no_workers` (unknown/unstarted pool) are
-%% left to propagate -- mislabeling them worker_died would hide a
-%% naming/startup bug behind a transient-looking error.
+%% then spillover across the remaining workers if the picked one is full,
+%% or is not running (dead, or restarting under its name). A worker dying
+%% with the call in flight (typically its C port died) is converted into
+%% the shared {error, worker_died} contract, and the request is not offered
+%% to another worker: it may have been sent already. Config errors such as
+%% wpool's bare `no_workers` (unknown/unstarted pool) are left to propagate
+%% -- mislabeling them worker_died would hide a naming/startup bug behind a
+%% transient-looking error.
 pool_call(PoolName, Msg) ->
     Bound = admission_bound(Msg),
     case attempt(fun(M) -> wpool:call(PoolName, M, random_worker, Bound) end,
@@ -499,7 +501,12 @@ pool_call(PoolName, Msg) ->
         {overload, FullWorker} ->
             %% The randomly-picked worker is at max_in_flight; others may
             %% have room, so offer the request to each remaining worker.
-            spillover(spillover_candidates(PoolName, FullWorker), Msg, Bound);
+            spillover(spillover_candidates(PoolName, FullWorker), Msg, Bound, overload);
+        not_running ->
+            %% The call never reached a worker, so the request was not
+            %% sent: the others may take it. An unregistered name has no
+            %% pid, so the dead one is not among them.
+            spillover(spillover_candidates(PoolName, undefined), Msg, Bound, worker_died);
         {ok, Reply} ->
             {ok, Reply};
         stale ->
@@ -533,11 +540,11 @@ stamp({async_req, ReplyTo, Req, Obs}, Bound) ->
 stamp(Req = #req{}, infinity) ->
     Req.
 
-%% One admission attempt, however the worker is addressed. Only a real
-%% reply, an at-capacity rejection carrying the full worker's pid, a
-%% bounded call timing out against an unresponsive worker (or refused by a
-%% worker that reached it after its deadline), or the worker dying with the
-%% call in flight can come back. The timeout mapping guards on the bound:
+%% One admission attempt, however the worker is addressed. Of what can
+%% come back, only worker_died may have sent the request: a sync request's
+%% call lasts the whole transfer, and an async one is written to the port
+%% before its reply. noproc (not_running) means the call found no process,
+%% before any message was sent. The timeout mapping guards on the bound:
 %% on an unbounded call a {timeout, _} exit can only be a worker that died
 %% with exit reason `timeout`.
 attempt(CallFun, Msg, Bound) ->
@@ -549,6 +556,8 @@ attempt(CallFun, Msg, Bound) ->
     catch
         exit:{timeout, {gen_server, call, _}} when Bound =/= infinity ->
             admission_timeout;
+        exit:{noproc, {gen_server, call, _}} ->
+            not_running;
         exit:{_Reason, {gen_server, call, _}} ->
             worker_died
     end.
@@ -560,30 +569,45 @@ stale_error() ->
 
 %% The rest of the pool in random-rotation order, minus the worker that just
 %% rejected: rotation spreads spillover load, the exclusion avoids a
-%% guaranteed-redundant call into the busiest worker's mailbox.
+%% guaranteed-redundant call into the busiest worker's mailbox. Given
+%% `undefined`, it leaves out every worker not running. A pool stopped
+%% since the first attempt has none: that attempt's error stands.
 spillover_candidates(PoolName, FullWorker) ->
-    Workers = wpool:get_workers(PoolName),
-    {Front, Back} = lists:split(rand:uniform(length(Workers)) - 1, Workers),
-    [W || W <- Back ++ Front, whereis(W) =/= FullWorker].
+    try wpool:get_workers(PoolName) of
+        Workers ->
+            {Front, Back} = lists:split(rand:uniform(length(Workers)) - 1, Workers),
+            [W || W <- Back ++ Front, whereis(W) =/= FullWorker]
+    catch
+        exit:no_workers -> []
+    end.
 
-spillover([], _Msg, _Bound) ->
-    {error, katipo_req:error_map(overload, <<>>)};
-spillover([Worker | Workers], Msg, Bound) ->
+%% Offer the request to each candidate in turn until one takes it. NoRoom
+%% is the error if none does: overload once any was full, else
+%% worker_died, as none was running.
+spillover([], _Msg, _Bound, NoRoom) ->
+    {error, katipo_req:error_map(NoRoom, <<>>)};
+spillover([Worker | Workers], Msg, Bound, NoRoom) ->
     case attempt(fun(M) -> wpool_process:call(Worker, M, Bound) end,
                  Msg, Bound) of
         {ok, Reply} ->
             {ok, Reply};
+        {overload, _Pid} ->
+            spillover(Workers, Msg, Bound, overload);
+        not_running ->
+            %% Dead or restarting: nothing to offer here, keep going.
+            spillover(Workers, Msg, Bound, NoRoom);
         admission_timeout ->
             %% Same fail-fast rationale as the first attempt: at most one
             %% bounded wait per admission, never one per candidate.
             {error, katipo_req:error_map(admission_timeout, <<>>)};
+        worker_died ->
+            %% It died with the request, which it may have sent: offering
+            %% it to another worker could send a POST twice.
+            {error, katipo_req:error_map(worker_died, <<>>)};
         stale ->
             %% Another pool has the name now: none of its workers will
             %% take the request either.
-            stale_error();
-        _NoRoom ->
-            %% Full, dead, or restarting: nothing to offer here, keep going.
-            spillover(Workers, Msg, Bound)
+            stale_error()
     end.
 
 -doc """

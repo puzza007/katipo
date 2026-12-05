@@ -136,6 +136,15 @@ All notable changes to this project are documented here. This project follows
   not a key and value no longer crashes the caller.
 
 ### Fixed
+- A request taken by a worker that then died could be sent again by
+  another worker of the pool: when the worker picked was full and the
+  request spilled over to one that sent it and died before the response,
+  it was offered to the next, so a POST could reach the server twice. It
+  now fails with `worker_died`, as a request the first worker took does.
+  A worker not running under its name, as while it restarts, never got
+  the request, so the request goes to another worker instead, where
+  before it failed with `worker_died` when that worker was the one
+  picked at random.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

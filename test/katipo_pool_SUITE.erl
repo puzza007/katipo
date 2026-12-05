@@ -1,8 +1,8 @@
 -module(katipo_pool_SUITE).
 
 %% Pool options that bound curl's connections: max_host_connections and
-%% maxconnects, observed through what a test server sees. No httpbin
-%% server is required.
+%% maxconnects, observed through what a test server sees; and how a
+%% request is offered to a pool's workers. No httpbin server is required.
 
 -export([all/0]).
 -export([init_per_suite/1]).
@@ -16,6 +16,9 @@
 -export([cap_is_per_worker/1]).
 -export([cache_evicts/1]).
 -export([cache_keeps/1]).
+-export([dead_worker_passed_over/1]).
+-export([worker_death_not_resent/1]).
+-export([pool_gone_mid_admission/1]).
 
 -include_lib("common_test/include/ct.hrl").
 
@@ -25,7 +28,8 @@
 
 all() ->
     [bad_values, one_connection_per_host, two_connections_per_host,
-     held_request_times_out, cap_is_per_worker, cache_evicts, cache_keeps].
+     held_request_times_out, cap_is_per_worker, cache_evicts, cache_keeps,
+     dead_worker_passed_over, worker_death_not_resent, pool_gone_mid_admission].
 
 init_per_suite(Config) ->
     {ok, _} = application:ensure_all_started(katipo),
@@ -126,6 +130,87 @@ connections_to_a(Pool, PoolOpts) ->
          timer:sleep(5)
      end || P <- [PortA, PortB, PortA]],
     length([x || {script_connection, Server} <- flush(), Server =:= A]).
+
+%% A worker not running under its name -- dead, or restarting -- never
+%% got the request, so another worker is given it, sync or async, whether
+%% it was the one picked or one spilled over to. Unregistering a worker's
+%% name stands in for its death, without the restart that would race the
+%% requests. Only with no worker running is the request worker_died.
+dead_worker_passed_over(_Config) ->
+    Pool = dead_worker_passed_over,
+    {ok, _} = katipo_pool:start(Pool, 2),
+    {ok, _Server, Port} = katipo_script_server:start([]),
+    Url = katipo_script_server:url(Port),
+    [W1, W2] = wpool:get_workers(Pool),
+    Pid1 = whereis(W1),
+    true = unregister(W1),
+    [{ok, #{status := 200}} = katipo:get(Pool, Url) || _ <- lists:seq(1, 20)],
+    [{ok, #{status := 200}} = katipo:await(Ref, ?WAIT)
+     || {ok, Ref} <- [katipo:async_get(Pool, Url) || _ <- lists:seq(1, 20)]],
+    Pid2 = whereis(W2),
+    true = unregister(W2),
+    {error, #{code := worker_died}} = katipo:get(Pool, Url),
+    {error, #{code := worker_died}} = katipo:async_get(Pool, Url),
+    true = register(W1, Pid1),
+    true = register(W2, Pid2).
+
+%% A worker that dies with a request it took may have sent it, so the
+%% request is not offered to another worker, which would send it again:
+%% the caller gets worker_died and the server sees the POST once. The
+%% first pick is made to report itself full, so the POST is taken by a
+%% worker it spilled over to, and the other worker has room.
+worker_death_not_resent(_Config) ->
+    Pool = worker_death_not_resent,
+    {ok, _} = katipo_pool:start(Pool, 3, [{max_in_flight, 1}]),
+    {ok, Server, Port} = katipo_script_server:start([hang, hang]),
+    Workers = [whereis(W) || W <- wpool:get_workers(Pool)],
+    [Full | _] = Workers,
+    ok = meck:new(wpool, [passthrough]),
+    try
+        meck:expect(wpool, call,
+                    fun(P, _Msg, random_worker, _Bound) when P =:= Pool -> {overload, Full};
+                       (P, Msg, Strategy, Bound) -> meck:passthrough([P, Msg, Strategy, Bound])
+                    end),
+        Self = self(),
+        _ = spawn_link(fun() ->
+                               Self ! {posted, katipo:post(Pool, katipo_script_server:url(Port),
+                                                           #{body => <<"once">>})}
+                       end),
+        request(Server),
+        [Admitter] = [W || W <- Workers, map_size(element(2, katipo_test_util:worker_state(W))) =:= 1],
+        true = Admitter =/= Full,
+        exit(element(1, katipo_test_util:worker_state(Admitter)), kill),
+        receive
+            {posted, Result} -> {error, #{code := worker_died}} = Result
+        after ?WAIT -> ct:fail(no_result)
+        end,
+        no_request(Server)
+    after
+        meck:unload(wpool)
+    end.
+
+%% A pool stopped between a request's first attempt, which found its worker
+%% gone, and the search for another leaves no worker to try: the request
+%% is worker_died, as the first attempt had it, rather than an exit.
+pool_gone_mid_admission(_Config) ->
+    Pool = pool_gone_mid_admission,
+    {ok, _} = katipo_pool:start(Pool, 2),
+    ok = meck:new(wpool, [passthrough]),
+    try
+        meck:expect(wpool, call,
+                    fun(P, _Msg, random_worker, _Bound) when P =:= Pool ->
+                            exit({noproc, {gen_server, call, []}});
+                       (P, Msg, Strategy, Bound) -> meck:passthrough([P, Msg, Strategy, Bound])
+                    end),
+        meck:expect(wpool, get_workers,
+                    fun(P) when P =:= Pool -> exit(no_workers);
+                       (P) -> meck:passthrough([P])
+                    end),
+        {error, #{code := worker_died}} = katipo:get(Pool, <<"http://192.0.2.1/">>),
+        {error, #{code := worker_died}} = katipo:async_get(Pool, <<"http://192.0.2.1/">>)
+    after
+        meck:unload(wpool)
+    end.
 
 request(Server) ->
     receive {script_request, Server, _, _} -> ok after ?WAIT -> ct:fail(no_request) end.
