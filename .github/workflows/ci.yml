@@ -436,3 +436,42 @@ jobs:
             make -C c_src CC="$cc -fno-stack-protector -U_FORTIFY_SOURCE -no-pie -Wl,-z,norelro,-z,lazy"
             hardening-check --nocfprotection priv/katipo
           done
+
+  eqwalizer:
+    # eqWAlizer still finds errors (mostly from dependencies' specs and
+    # terms narrowed at runtime), so the job only reports them, as
+    # annotations. Without --bail-on-error elp exits 0 when it finds some,
+    # where with it the job would be red on every run; continue-on-error
+    # keeps anything else that goes wrong from failing the workflow.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    name: eqWAlizer (advisory)
+    continue-on-error: true
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: erlef/setup-beam@v1
+        with:
+          otp-version: '27'
+          rebar3-version: '3.28.0'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y make gcc libevent-dev libcurl4-openssl-dev
+
+      - name: Install ELP
+        # Checked against a pinned digest, as it runs with the job's token.
+        run: |
+          curl -fsSL -o elp.tar.gz https://github.com/WhatsApp/erlang-language-platform/releases/download/2026-11-30/elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz
+          echo "10b9d523e49033f7ac8e4c4a66c9d1043679175544900b75a9957ddd8324d3c6  elp.tar.gz" | sha256sum -c -
+          sudo tar xzf elp.tar.gz -C /usr/local/bin elp
+          rm elp.tar.gz
+          elp version
+
+      - name: Run eqWAlizer
+        # The dev profile brings in eqwalizer_support.
+        run: |
+          rebar3 as dev compile
+          elp eqwalize-all --rebar --as dev --format github
