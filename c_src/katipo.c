@@ -529,7 +529,16 @@ static const char *curl_error_code(CURLcode error) {
 }
 
 static void check_multi_info(GlobalInfo *global);
-static void fail_conn(ConnInfo *conn, CURLcode code, const char *fmt, ...);
+/* Lets the compiler check fail_conn's format strings against their
+ * arguments, as it does printf's. */
+#ifdef __GNUC__
+#define KATIPO_PRINTF(fmt, args) __attribute__((format(printf, fmt, args)))
+#else
+#define KATIPO_PRINTF(fmt, args)
+#endif
+
+static void fail_conn(ConnInfo *conn, CURLcode code, const char *fmt, ...)
+    KATIPO_PRINTF(3, 4);
 static void complete_conn(GlobalInfo *global, ConnInfo *conn, CURLcode res);
 
 /* What a body command carries: a chunk of a streamed body, its end, or
