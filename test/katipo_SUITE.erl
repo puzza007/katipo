@@ -347,6 +347,7 @@ groups() ->
        otel_metrics_recorded,
        otel_async_span_created,
        otel_async_metrics_recorded,
+       otel_async_span_ended_on_raise,
        otel_url_sanitization]},
      %% Alone: it changes the VM's working directory.
      {cwd, [], [file_body_relative]},
@@ -2456,6 +2457,27 @@ otel_async_metrics_recorded(_Config) ->
                          #{ssl_verifyhost => false, ssl_verifypeer => false}),
     {ok, #{status := 200}} = katipo:await(Ref),
     assert_request_counter().
+
+%% A pool stopped between the request reading its defaults and its
+%% admission makes wpool exit no_workers in the caller; the async span
+%% started for the request is still ended, not left open.
+otel_async_span_ended_on_raise(_Config) ->
+    ok = setup_span_exporter(),
+    Pool = otel_async_span_ended_on_raise,
+    {ok, _} = katipo_pool:start(Pool, 1),
+    ok = meck:new(katipo_defaults, [passthrough]),
+    try
+        meck:expect(katipo_defaults, merge_into,
+                    fun(P, Opts) ->
+                            Merged = meck:passthrough([P, Opts]),
+                            ok = katipo_pool:stop(P),
+                            Merged
+                    end),
+        {'EXIT', no_workers} = (catch katipo:async_get(Pool, <<"http://192.0.2.1/">>))
+    after
+        meck:unload(katipo_defaults)
+    end,
+    assert_span_name(<<"HTTP GET">>).
 
 %% Point the OTel span/metric exporters at this (the test) process so it can
 %% receive {span, _} / {otel_metric, _} messages.

@@ -365,14 +365,20 @@ async_req(PoolName, Opts0)
 %% before registering the request can notify nobody afterwards. pool_call
 %% turns both into an immediate {error, worker_died} return. The returned
 %% Ref is worker-minted (a process alias; see the worker's admission clause
-%% for the full lifecycle).
+%% for the full lifecycle). An exception from wpool, as for a pool stopped
+%% since its defaults were read, is the caller's, but the span started for
+%% the request is ended first: nothing else would end it.
 dispatch_async(PoolName, ReplyTo, Req, Obs) ->
-    case pool_call(PoolName, {async_req, ReplyTo, Req, Obs}) of
+    try pool_call(PoolName, {async_req, ReplyTo, Req, Obs}) of
         {ok, UserRef} when is_reference(UserRef) ->
             {ok, UserRef};
         {error, Error} ->
             katipo_span:finish_async(Obs, error, Error, []),
             {error, Error}
+    catch
+        Class:Reason:Stacktrace ->
+            katipo_span:end_async(Obs),
+            erlang:raise(Class, Reason, Stacktrace)
     end.
 
 -doc """

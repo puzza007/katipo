@@ -172,6 +172,10 @@ All notable changes to this project are documented here. This project follows
   workers, on which every request raised `badarg`; a negative size failed
   inside `wpool`. A size that is not a positive integer now fails with
   `function_clause`, as a size that is not an integer did.
+- An async request whose admission raised, as one to a pool stopped
+  while the request was being made does with `no_workers`, left its
+  OpenTelemetry span open. It is now ended before the exception goes on
+  to the caller.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a
