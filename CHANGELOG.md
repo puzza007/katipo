@@ -147,6 +147,9 @@ All notable changes to this project are documented here. This project follows
 - The C port writes a large response body to the VM in fewer, larger
   writes, and on Linux makes its pipe to the VM 1 MB once it first sends
   one. Buffered 1 MB responses are about a third faster.
+- The C port finds the transfer a cancel, flow grant or body chunk is
+  for by hashing its ref rather than by scanning every transfer, which
+  made many concurrent streams quadratic.
 
 ### Fixed
 - A request taken by a worker that then died could be sent again by

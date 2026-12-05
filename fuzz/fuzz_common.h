@@ -44,6 +44,28 @@ void katipo_fatal(int status, const char *fmt, ...) {
     }                                                                       \
   } while (0)
 
+/* The in-flight transfers, counted by walking the port's hash rather than
+ * trusting its count, and any one of them, or NULL if there are none. */
+static inline size_t count_conns(GlobalInfo *global) {
+  size_t n = 0;
+  for (size_t i = 0; i < global->nbuckets; i++) {
+    for (ConnInfo *c = global->buckets[i]; c != NULL; c = c->hnext) {
+      n++;
+    }
+  }
+  FUZZ_ASSERT(n == global->nconns);
+  return n;
+}
+
+static inline ConnInfo *any_conn(GlobalInfo *global) {
+  for (size_t i = 0; i < global->nbuckets; i++) {
+    if (global->buckets[i] != NULL) {
+      return global->buckets[i];
+    }
+  }
+  return NULL;
+}
+
 /* A cursor over the fuzzer's input. Reads past the end yield zeros, so a
  * target never has to bail out half way through building its input. */
 typedef struct {

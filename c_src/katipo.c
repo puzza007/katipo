@@ -119,9 +119,13 @@ typedef struct _GlobalInfo {
   size_t rlen;
   char *fbuf;
   size_t flen, fhave;
-  /* Intrusive list of in-flight transfers so a cancel can find and abort a
-   * specific request by its {pid, ref} identity. */
-  struct _ConnInfo *active_conns;
+  /* The in-flight transfers, hashed by ref, so that a command (a cancel,
+   * or a flow or body command, one per chunk) finds its own by its
+   * {pid, ref} identity without a scan, which made many concurrent
+   * streams quadratic. nbuckets is a power of two, and at least nconns. */
+  struct _ConnInfo **buckets;
+  size_t nbuckets;
+  size_t nconns;
 } GlobalInfo;
 
 typedef struct _ConnInfo {
@@ -200,7 +204,7 @@ typedef struct _ConnInfo {
   double pretransfer_time;
   double redirect_time;
   double starttransfer_time;
-  struct _ConnInfo *prev, *next; /* GlobalInfo.active_conns list links */
+  struct _ConnInfo *hnext; /* GlobalInfo.buckets chain */
 } ConnInfo;
 
 typedef struct _SockInfo {
@@ -853,24 +857,67 @@ static void send_demand_to_erlang(ConnInfo *conn) {
   ei_x_free(&result);
 }
 
-static void register_conn(GlobalInfo *global, ConnInfo *conn) {
-  conn->prev = NULL;
-  conn->next = global->active_conns;
-  if (conn->next) {
-    conn->next->prev = conn;
+/* A ref's bucket: FNV-1a over its id words, which are what tell one ref
+ * from another made by the same node. */
+static ConnInfo **ref_bucket(GlobalInfo *global, const erlang_ref *ref) {
+  uint64_t h = 14695981039346656037ULL;
+  int words = ref->len;
+
+  if (words > (int)(sizeof(ref->n) / sizeof(ref->n[0]))) {
+    words = (int)(sizeof(ref->n) / sizeof(ref->n[0]));
   }
-  global->active_conns = conn;
+  /* ei_cmp_refs takes missing words for zeros, so leave out zeros at the
+   * end: refs it finds equal must share a bucket. */
+  while (words > 0 && ref->n[words - 1] == 0) {
+    words--;
+  }
+  for (int i = 0; i < words; i++) {
+    h = (h ^ ref->n[i]) * 1099511628211ULL;
+  }
+  return &global->buckets[(size_t)(h ^ (h >> 32)) & (global->nbuckets - 1)];
 }
 
-/* O(1) removal thanks to the prev link; no head-to-node scan. */
-static void unlink_conn(GlobalInfo *global, ConnInfo *conn) {
-  if (conn->prev) {
-    conn->prev->next = conn->next;
-  } else {
-    global->active_conns = conn->next;
+static void hash_conn(GlobalInfo *global, ConnInfo *conn) {
+  ConnInfo **bucket = ref_bucket(global, conn->ref);
+
+  conn->hnext = *bucket;
+  *bucket = conn;
+}
+
+/* Make n buckets, and rehash every transfer into them. */
+static void resize_buckets(GlobalInfo *global, size_t n) {
+  ConnInfo **old = global->buckets;
+  size_t oldn = global->nbuckets;
+
+  global->buckets = xcalloc(n, sizeof(*global->buckets));
+  global->nbuckets = n;
+  for (size_t i = 0; i < oldn; i++) {
+    for (ConnInfo *conn = old[i], *next; conn != NULL; conn = next) {
+      next = conn->hnext;
+      hash_conn(global, conn);
+    }
   }
-  if (conn->next) {
-    conn->next->prev = conn->prev;
+  free(old);
+}
+
+/* Once conn->ref is set. */
+static void register_conn(GlobalInfo *global, ConnInfo *conn) {
+  if (global->nconns >= global->nbuckets) {
+    resize_buckets(global, global->nbuckets * 2);
+  }
+  hash_conn(global, conn);
+  global->nconns++;
+}
+
+/* A walk of conn's bucket, which holds about one transfer. */
+static void unlink_conn(GlobalInfo *global, ConnInfo *conn) {
+  for (ConnInfo **p = ref_bucket(global, conn->ref); *p != NULL;
+       p = &(*p)->hnext) {
+    if (*p == conn) {
+      *p = conn->hnext;
+      global->nconns--;
+      return;
+    }
   }
 }
 
@@ -902,7 +949,7 @@ static void free_conn(GlobalInfo *global, ConnInfo *conn) {
  * already completed or was cancelled. */
 static ConnInfo *find_conn(GlobalInfo *global, erlang_pid *pid,
                            erlang_ref *ref) {
-  for (ConnInfo *conn = global->active_conns; conn; conn = conn->next) {
+  for (ConnInfo *conn = *ref_bucket(global, ref); conn; conn = conn->hnext) {
     if (ei_cmp_refs(conn->ref, ref) == 0 && ei_cmp_pids(conn->pid, pid) == 0) {
       return conn;
     }
@@ -912,7 +959,7 @@ static ConnInfo *find_conn(GlobalInfo *global, erlang_pid *pid,
 
 /* Abort the in-flight transfer matching {pid, ref}, if we still have it. No
  * response is sent to Erlang -- the request is simply dropped. A no-op if the
- * request already completed (already removed from active_conns). */
+ * request already completed. */
 static void cancel_conn(GlobalInfo *global, erlang_pid *pid, erlang_ref *ref) {
   ConnInfo *conn = find_conn(global, pid, ref);
   if (conn) {
@@ -1551,10 +1598,10 @@ static void new_conn(long method, char *url, struct curl_slist *req_headers,
     errx(2, "Failed to allocate response buffers, exiting!\n");
   }
   conn->global = global;
-  register_conn(global, conn);
   conn->url = url;
   conn->pid = pid;
   conn->ref = ref;
+  register_conn(global, conn);
   conn->req_headers = req_headers;
   conn->req_cookies = req_cookies;
   conn->post_data = body->data;
@@ -2393,6 +2440,7 @@ static void global_init(GlobalInfo *global) {
   }
   global->timer_event = evtimer_new(global->evbase, timer_cb, global);
   global->ver = curl_version_info(CURLVERSION_NOW);
+  resize_buckets(global, 256);
 
   curl_multi_setopt(global->multi, CURLMOPT_SOCKETFUNCTION, sock_cb);
   curl_multi_setopt(global->multi, CURLMOPT_SOCKETDATA, global);
@@ -2501,6 +2549,7 @@ int main(int argc, char **argv) {
   event_free(global.from_erlang);
   free(global.rbuf);
   free(global.fbuf);
+  free(global.buckets);
   bufferevent_free(global.to_erlang);
   curl_multi_cleanup(global.multi);
   curl_share_cleanup(global.shobject);

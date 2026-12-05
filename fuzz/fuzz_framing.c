@@ -10,7 +10,7 @@
  *
  * Checked after every piece:
  *  - exactly the frames that have arrived in full have been handled: the
- *    in-flight list holds the requests among them not cancelled since;
+ *    in-flight transfers are the requests among them not cancelled since;
  *  - the port sends nothing back (every request is one Erlang accepted).
  * And at the end, nothing is left half read. */
 #define KATIPO_RBUF_SIZE 256
@@ -42,14 +42,6 @@ int LLVMFuzzerInitialize(int *argc, char ***argv) {
 static int unread(void) {
   int n = 0;
   FUZZ_ASSERT(ioctl(pipe_fds[0], FIONREAD, &n) == 0);
-  return n;
-}
-
-static size_t count_active(void) {
-  size_t n = 0;
-  for (ConnInfo *c = global.active_conns; c; c = c->next) {
-    n++;
-  }
   return n;
 }
 
@@ -122,14 +114,14 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
     while (handled < frames && frame_end[handled] <= sent) {
       handled++;
     }
-    FUZZ_ASSERT(count_active() == (handled ? live_after[handled - 1] : 0));
+    FUZZ_ASSERT(count_conns(&global) == (handled ? live_after[handled - 1] : 0));
     FUZZ_ASSERT(evbuffer_get_length(out) == 0);
   }
   FUZZ_ASSERT(global.rlen == 0 && global.fbuf == NULL);
 
   ei_x_free(&stream);
-  while (global.active_conns) {
-    free_conn(&global, global.active_conns);
+  for (ConnInfo *c; (c = any_conn(&global)) != NULL;) {
+    free_conn(&global, c);
   }
   return 0;
 }
