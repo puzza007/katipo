@@ -410,8 +410,8 @@ declared `length`, no demand comes once that many bytes are sent, and no
 eof is needed; a body longer or shorter fails the request with
 `read_error`. Anything sent after `eof` is ignored. Routed like `cancel/2`
 and equally best-effort: sending to an unknown or completed request is a
-harmless no-op. `Data` must be iodata of at most 4 GiB, which one port
-frame carries; anything else raises `badarg`. An empty chunk sends nothing
+harmless no-op. `Data` must be iodata of at most 4 GiB less 4 KiB, which
+one port frame carries; anything else raises `badarg`. An empty chunk sends nothing
 and is answered with another demand.
 """.
 -spec send_body(katipo_pool:name(), reference(), iodata() | eof) -> ok.

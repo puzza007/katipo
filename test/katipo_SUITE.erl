@@ -234,6 +234,7 @@ groups() ->
        path_opts_not_text,
        string_opts_nul,
        secrets_not_shown,
+       body_too_large,
        int_opts_out_of_range,
        bad_opts_names_everything,
        body_frame_shares_large_body,
@@ -1595,6 +1596,30 @@ secrets_not_shown(_) ->
     {ok, Named} = erl_parse:parse_term(Tokens),
     [] = Named -- [{K, invalid} || K <- maps:keys(Opts)],
     <<"[{password,invalid}]">> = Nul.
+
+%% A request the port could not take in one frame -- it decodes the frame
+%% with sizes that are C ints, and would die on one of 2 GiB, failing every
+%% request in flight on it -- is bad_opts. What counts is the request as
+%% encoded: an iolist's elements each add to it, and so do the headers.
+%% The pieces are one binary referenced again and again, so nothing that
+%% large is made.
+body_too_large(_) ->
+    TooLarge = <<"[{request,too_large}]">>,
+    Piece = binary:copy(<<"x">>, 16 bsl 20),
+    Most = lists:duplicate(126, Piece),
+    ok = katipo:check_opts(#{method => post, body => Most}),
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => [Piece, Piece | Most]}),
+    Header = {<<"X-Big">>, binary:copy(<<"y">>, 32 bsl 20)},
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => Most, headers => [Header]}),
+    Small = lists:duplicate(4200000, binary:copy(<<"z">>, 507)),
+    true = iolist_size(Small) < 16#7f000000,
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:check_opts(#{method => post, body => Small}),
+    {error, #{code := bad_opts, message := TooLarge}} =
+        katipo:req(?POOL, #{url => <<"http://192.0.2.1">>, method => post,
+                            body => lists:duplicate(256, Piece)}).
 
 sslversion(Config) ->
     CACert = ?config(cacert_file, Config),

@@ -2172,9 +2172,20 @@ static void erl_input(struct bufferevent *ev, void *arg) {
     }
 
     buf = (char *)xmalloc(len);
-    data_read = bufferevent_read(global->from_erlang, buf, len);
-    if (data_read != len) {
-      errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
+    /* evbuffer_remove, under bufferevent_read, returns an int, so a frame
+     * of 2 GiB or more, as a body chunk can be, is read in pieces. */
+    for (data_read = 0; data_read < len;) {
+      size_t want = len - data_read;
+      int got;
+
+      if (want > INT_MAX) {
+        want = INT_MAX;
+      }
+      got = evbuffer_remove(input, buf + data_read, want);
+      if (got <= 0) {
+        errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
+      }
+      data_read += (size_t)got;
     }
 
     handle_frame(global, buf, len);

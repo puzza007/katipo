@@ -187,6 +187,16 @@ All notable changes to this project are documented here. This project follows
 - `ca_cache_timeout => 0` did not turn off curl's CA cache, as documented:
   the port set `CURLOPT_CA_CACHE_TIMEOUT` only for a value other than 0,
   so 0 left curl's default of a day. It is now passed on.
+- A request body of 2 GiB or more as iodata, or a `send_body/3` chunk of
+  2 GiB or more, killed the worker's C port, and with it every request in
+  flight on the worker: the port read a frame with a call that counts in
+  a C `int`, and decoded the body with sizes that are. The port now reads
+  a frame of any size `{packet, 4}` carries, so a chunk up to the
+  documented 4 GiB (less 4 KiB, which the chunk's command takes) goes
+  through, and a request whose body as iodata, url, headers and cookies
+  come to over 2 GiB less 16 MiB encoded is `bad_opts`
+  (`{request, too_large}`); a `{file, _}` or `{stream, _}` body does not
+  count.
 - A request is now bounded by its own `timeout_ms` alone. katipo's timer
   ran for the longer of `timeout_ms` and `connecttimeout_ms`, leaving the
   bound to curl, which up to at least 8.11 does not enforce it while a

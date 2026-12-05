@@ -84,7 +84,14 @@ unshown(Error) ->
 
 cross_field_errors(Req, Url, Invalid) ->
     url_error(Req, Url, Invalid) ++ head_body_error(Req) ++
-        stream_opts_error(Req, Invalid) ++ low_speed_error(Req, Invalid) ++ retry_error(Req).
+        stream_opts_error(Req, Invalid) ++ low_speed_error(Req, Invalid) ++ retry_error(Req) ++
+        size_error(Req).
+
+%% A request the port can take in one frame (?MAX_REQ_SIZE), measured as
+%% the worker encodes it: the body, which a {file, _} or {stream, _} body
+%% keeps out of the frame, with the url, headers, cookies and options.
+size_error(Req) ->
+    [{request, too_large} || erlang:external_size(Req) > ?MAX_REQ_SIZE].
 
 url_error(#req{url = undefined}, url, Invalid) ->
     [{url, undefined} || not lists:member(url, Invalid)];
