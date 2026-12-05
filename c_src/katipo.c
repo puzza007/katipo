@@ -50,6 +50,18 @@
 #define KATIPO_RBUF_SIZE (256 * 1024)
 #endif
 
+/* Writes to Erlang: libevent's default cap on a single write, and the cap
+ * and pipe size once a frame is this large (size_writes). */
+#define SMALL_WRITE (16 * 1024)
+#define LARGE_FRAME (64 * 1024)
+#define LARGE_WRITE (1024 * 1024)
+#define LARGE_PIPE (1024 * 1024)
+
+/* Linux's, which glibc declares only under _GNU_SOURCE. */
+#if defined(__linux__) && !defined(F_SETPIPE_SZ)
+#define F_SETPIPE_SZ 1031
+#endif
+
 #define K_CURLOPT_CONNECTTIMEOUT_MS 5
 #define K_CURLOPT_FOLLOWLOCATION 6
 #define K_CURLOPT_SSL_VERIFYHOST 7
@@ -98,6 +110,7 @@ typedef struct _GlobalInfo {
   int still_running;
   curl_version_info_data *ver;
   struct bufferevent *to_erlang;
+  int pipe_grown; /* to_erlang's pipe has been made larger, or tried */
   /* Reading frames from Erlang (erl_input): rbuf holds rlen bytes, whole
    * frames and the start of the next; a frame too large for it is read
    * straight into fbuf, which has fhave of its flen bytes so far. */
@@ -559,6 +572,37 @@ static void add_frame_len(struct evbuffer *out, size_t len) {
   }
 }
 
+/* Size writes to Erlang for the response body just queued, frame_len
+ * bytes with its term. libevent writes at most 16 KB to a call, and a
+ * pipe holds 64 KB, so a 1 MB body took dozens of writes, each a wakeup
+ * of the port and of the VM. Small responses, though, reach the VM best
+ * in that even stream: a larger cap for every frame cost them throughput.
+ * So the cap follows the body last queued, unless a large one is still
+ * waiting to be written, and the pipe grows, where Linux allows it, once
+ * the first large one is queued. Not before: an unprivileged user's pipes
+ * share a budget (pipe-user-pages-soft), and once it is spent every new
+ * pipe the user opens is small. */
+static void size_writes(GlobalInfo *global, size_t frame_len) {
+  if (frame_len < LARGE_FRAME) {
+    if (evbuffer_get_length(bufferevent_get_output(global->to_erlang)) <
+        LARGE_FRAME) {
+      (void)bufferevent_set_max_single_write(global->to_erlang, SMALL_WRITE);
+    }
+    return;
+  }
+#ifdef __linux__
+  if (!global->pipe_grown) {
+    evutil_socket_t fd = bufferevent_getfd(global->to_erlang);
+
+    global->pipe_grown = 1;
+    if (fd >= 0) {
+      (void)fcntl(fd, F_SETPIPE_SZ, LARGE_PIPE); /* best effort */
+    }
+  }
+#endif
+  (void)bufferevent_set_max_single_write(global->to_erlang, LARGE_WRITE);
+}
+
 static void send_to_erlang(GlobalInfo *global, char *buffer, size_t buffer_len) {
   struct evbuffer *out = bufferevent_get_output(global->to_erlang);
 
@@ -697,10 +741,13 @@ static void send_ok_to_erlang(ConnInfo *conn) {
 
   encode_metrics(&msg, conn);
 
-  begin_body_frame(out, &msg, evbuffer_get_length(conn->body));
+  size_t body_len = evbuffer_get_length(conn->body);
+
+  begin_body_frame(out, &msg, body_len);
   if (evbuffer_add_buffer(out, conn->body)) {
     errx(2, "evbuffer_add_buffer");
   }
+  size_writes(conn->global, msg.index + body_len);
   ei_x_free(&msg);
 }
 
@@ -745,6 +792,7 @@ static void send_chunk_to_erlang(ConnInfo *conn, void *data, size_t len) {
   if (evbuffer_add(out, data, len)) {
     errx(2, "evbuffer_add");
   }
+  size_writes(conn->global, prefix.index + len);
   ei_x_free(&prefix);
 }
 
@@ -2301,6 +2349,12 @@ static void erlang_init(GlobalInfo *global) {
     errx(2, "bufferevent_socket_new");
   }
   bufferevent_setcb(global->to_erlang, NULL, NULL, erl_error, global);
+  /* erts hands the port a blocking pipe, in which a write as large as
+   * size_writes allows would hold up the event loop until Erlang had read
+   * nearly all of it. */
+  if (evutil_make_socket_nonblocking(STDOUT_FILENO) < 0) {
+    errx(2, "Could not make the output non-blocking");
+  }
 
   bufferevent_enable(global->to_erlang, EV_WRITE);
 }

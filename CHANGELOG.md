@@ -144,6 +144,9 @@ All notable changes to this project are documented here. This project follows
   libevent bufferevent, which read 4 KB at a time: many small frames are
   read at once and handled in place, and a large one straight into its
   own buffer. Uploading 1 MB bodies is about twice as fast.
+- The C port writes a large response body to the VM in fewer, larger
+  writes, and on Linux makes its pipe to the VM 1 MB once it first sends
+  one. Buffered 1 MB responses are about a third faster.
 
 ### Fixed
 - A request taken by a worker that then died could be sent again by
