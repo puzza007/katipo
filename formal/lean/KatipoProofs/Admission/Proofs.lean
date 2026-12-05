@@ -64,8 +64,9 @@ structure Inv (P : Params) (s : St R) : Prop where
   effZero : ∀ r, s.effCancel r = true → s.delivered r = 0
   /-- spans end on terminal outcomes and effective cancels, nowhere else -/
   spanEq : ∀ r, s.spans r = s.delivered r + (s.effCancel r).toNat
-  /-- metrics are recorded on terminal outcomes, nowhere else -/
-  metricsEq : ∀ r, s.metrics r = s.delivered r
+  /-- metrics are recorded on terminal outcomes, nowhere else (not on a
+  raise) -/
+  metricsLe : ∀ r, s.metrics r ≤ s.delivered r
   stop : s.progressStop = false
 
 theorem inv_init (P : Params) : Inv P (init : St R) := by
@@ -116,6 +117,12 @@ theorem inv_sendLive (hI : Inv P s) (r : R) (hs : s.sent r = false) :
 
 theorem inv_sendDead (hI : Inv P s) (r : R) (hs : s.sent r = false) :
     Inv P { resolve s r 1 with sent := upd s.sent r true } := by
+  adm_inv r
+
+theorem inv_sendRaise (hI : Inv P s) (r : R) (hs : s.sent r = false) :
+    Inv P { s with sent := upd s.sent r true,
+                   delivered := upd s.delivered r (s.delivered r + 1),
+                   spans := upd s.spans r (s.spans r + 1) } := by
   adm_inv r
 
 theorem inv_expire (hI : Inv P s) (r : R) :
@@ -253,6 +260,7 @@ theorem inv_step {P : Params} (hP : Safe P) {s t : St R} (hI : Inv P s)
   cases h with
   | sendLive r hs _ => exact inv_sendLive hI r hs
   | sendDead r hs _ => exact inv_sendDead hI r hs
+  | sendRaise r hs => exact inv_sendRaise hI r hs
   | expire r => exact inv_expire hI r
   | callerTimeout r hct hp he hsl => exact inv_callerTimeout hI hP r hct hp he hsl
   | sendCancel r => exact inv_sendCancel hI r
@@ -299,7 +307,7 @@ theorem no_delivery_after_effective_cancel_proof (P : Params) (hP : Safe P) (s :
 theorem telemetry_at_most_once_proof (P : Params) (hP : Safe P) (s : St R)
     (h : Reach P s) (r : R) : s.spans r ≤ 1 ∧ s.metrics r ≤ 1 := by
   have hI := inv_reach hP h
-  have h1 := hI.once r; have h2 := hI.spanEq r; have h3 := hI.metricsEq r
+  have h1 := hI.once r; have h2 := hI.spanEq r; have h3 := hI.metricsLe r
   have h4 := hI.effZero r
   cases he : s.effCancel r <;> simp [he] at h2 h4 <;> omega
 

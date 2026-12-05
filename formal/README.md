@@ -470,8 +470,12 @@ uses it. The url's resolution and `uri_string`'s normalisation are trusted.
 
 The telemetry counters exist only in the Lean model. They count the
 `katipo_span` calls at each code site: `finish_async/4` on every terminal
-outcome, and `end_async/1` on an effective cancel. No step reads them, so
-they add nothing to the TLA+ spec's behaviours.
+outcome, and `end_async/1` on an effective cancel or when the admission
+raises (`sendRaise`: wpool's `no_workers` for a pool stopped since the
+request read its defaults; `attempt/3` catches every exit of the call
+itself, so a raise means no worker was called). No step reads them, so
+they add nothing to the TLA+ spec's behaviours; `sendRaise` is a Lean-only
+step, as the TLA+ spec has no pool to stop.
 
 These hold under `Safe P`, which is either the shipped protocol (deadline plus
 slack) or the pre-#185 one whose caller never gave up.
