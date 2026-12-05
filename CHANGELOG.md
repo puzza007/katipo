@@ -140,6 +140,10 @@ All notable changes to this project are documented here. This project follows
 - The C port ignores `SIGPIPE` once, and where curl resolves names
   asynchronously sets `CURLOPT_NOSIGNAL`, so curl no longer swaps signal
   handlers around each call it makes for a transfer.
+- The C port reads frames from the VM itself rather than through a
+  libevent bufferevent, which read 4 KB at a time: many small frames are
+  read at once and handled in place, and a large one straight into its
+  own buffer. Uploading 1 MB bodies is about twice as fast.
 
 ### Fixed
 - A request taken by a worker that then died could be sent again by

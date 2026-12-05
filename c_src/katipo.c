@@ -43,6 +43,13 @@
  * or half the open-file limit if that is less. */
 #define DEFAULT_MAXCONNECTS 1024L
 
+/* Frames from Erlang are read into a buffer this size, as many to a read
+ * as fit; a larger one is read into a buffer of its own. The fuzz target
+ * makes it small, to reach both with small inputs. */
+#ifndef KATIPO_RBUF_SIZE
+#define KATIPO_RBUF_SIZE (256 * 1024)
+#endif
+
 #define K_CURLOPT_CONNECTTIMEOUT_MS 5
 #define K_CURLOPT_FOLLOWLOCATION 6
 #define K_CURLOPT_SSL_VERIFYHOST 7
@@ -89,10 +96,16 @@ typedef struct _GlobalInfo {
   CURLM *multi;
   CURLSH *shobject;
   int still_running;
-  size_t to_get;
   curl_version_info_data *ver;
   struct bufferevent *to_erlang;
-  struct bufferevent *from_erlang;
+  /* Reading frames from Erlang (erl_input): rbuf holds rlen bytes, whole
+   * frames and the start of the next; a frame too large for it is read
+   * straight into fbuf, which has fhave of its flen bytes so far. */
+  struct event *from_erlang;
+  char *rbuf;
+  size_t rlen;
+  char *fbuf;
+  size_t flen, fhave;
   /* Intrusive list of in-flight transfers so a cancel can find and abort a
    * specific request by its {pid, ref} identity. */
   struct _ConnInfo *active_conns;
@@ -1985,10 +1998,10 @@ static void free_eopts(EasyOpts *eopts) {
 }
 
 /* Decode and act on one complete frame from Erlang: a request, or a
- * cancel or flow command. buf holds the term, version byte first; the
- * caller frees it. Split out of erl_input so the decoding can be fuzzed
- * without the pipe (see fuzz/). */
-/* One frame from Erlang, len bytes. */
+ * cancel or flow command. buf holds the term, version byte first; it is
+ * the caller's, and good only for the call. Split out of erl_input so the
+ * decoding can be fuzzed without the pipe (see fuzz/). The frame is len
+ * bytes. */
 static void handle_frame(GlobalInfo *global, char *buf, size_t len) {
   int index;
   int version;
@@ -2145,64 +2158,131 @@ cleanup:
   free_eopts(&eopts);
 }
 
-static void erl_input(struct bufferevent *ev, void *arg) {
-  (void)ev; /* reads global->from_erlang, not this handle */
-  u_int32_t len;
-  size_t data_read;
-  char *buf;
+/* Act on one frame. Valid ETF always starts with version tag 131. A
+ * mismatch means the pipe framing is corrupt and unrecoverable (we can no
+ * longer trust subsequent length prefixes), so exit and let the supervisor
+ * restart the port with a fresh pipe. Well-framed terms that merely decode
+ * to the wrong shape are handled gracefully via the `goto cleanup` path in
+ * handle_frame, which replies with an error and continues. */
+static void dispatch_frame(GlobalInfo *global, char *buf, size_t len) {
+  if (len < 1 || (unsigned char)buf[0] != 131) {
+    errx(2, "Invalid packet: not an Erlang term (first byte: %u)",
+         len < 1 ? 0u : (unsigned)(unsigned char)buf[0]);
+  }
+  handle_frame(global, buf, len);
+}
 
-  GlobalInfo *global = (GlobalInfo *)arg;
-  struct evbuffer *input = bufferevent_get_input(global->from_erlang);
+/* Act on every whole frame at the front of rbuf, in place, and keep what
+ * follows for the next read. A frame that could not fit in rbuf moves,
+ * as much of it as has arrived, to a buffer of its own. Either way rbuf
+ * is left with room to read into. */
+static void take_frames(GlobalInfo *global) {
+  size_t pos = 0;
 
-  while (global->to_get > 0 || evbuffer_get_length(input) > sizeof(len)) {
-    if (global->to_get > 0) {
-      len = global->to_get;
-      global->to_get = 0;
+  while (global->rlen - pos >= 4) {
+    uint32_t len;
+    size_t have = global->rlen - pos - 4;
+
+    memcpy(&len, global->rbuf + pos, sizeof(len));
+    len = ntohl(len);
+    if (have >= len) {
+      dispatch_frame(global, global->rbuf + pos + 4, len);
+      pos += 4 + (size_t)len;
+    } else if ((size_t)len + 4 > KATIPO_RBUF_SIZE) {
+      global->fbuf = xmalloc(len);
+      memcpy(global->fbuf, global->rbuf + pos + 4, have);
+      global->flen = len;
+      global->fhave = have;
+      pos = global->rlen;
     } else {
-      if (bufferevent_read(global->from_erlang, &len, sizeof(len)) != sizeof(len)) {
-        errx(2, "Couldn't read packet length");
-      }
-      len = ntohl(len);
-    }
-
-    if (evbuffer_get_length(input) < len) {
-      global->to_get = len;
       break;
     }
+  }
+  if (pos > 0) {
+    memmove(global->rbuf, global->rbuf + pos, global->rlen - pos);
+    global->rlen -= pos;
+  }
+}
 
-    /* Peek at first byte — valid ETF always starts with version tag 131.
-     * A mismatch means the pipe framing is corrupt and unrecoverable (we
-     * can no longer trust subsequent length prefixes), so exit and let the
-     * supervisor restart the port with a fresh pipe. Well-framed terms that
-     * merely decode to the wrong shape are handled gracefully via the
-     * `goto cleanup` path in handle_frame, which replies with an error and
-     * continues. */
-    {
-      unsigned char first_byte;
-      if (evbuffer_copyout(input, &first_byte, 1) != 1 || first_byte != 131) {
-        errx(2, "Invalid packet: not an Erlang term (first byte: %u)", first_byte);
+/* Erlang's frames, read from fd (the port's stdin) as it becomes
+ * readable. Not through a bufferevent: libevent 2.1 reads 4 KB at a time
+ * into one, and each frame was then copied out of it, so a 1 MB request
+ * body took 256 reads, each its own turn of the event loop. */
+static void erl_input(evutil_socket_t fd, short what, void *arg) {
+  GlobalInfo *global = (GlobalInfo *)arg;
+  (void)what;
+
+  /* A bounded number of reads, and at most a buffer's worth of frames
+   * acted on, so that curl's sockets and timer get a turn; the event fires
+   * again while there is more to read. */
+  size_t taken = 0;
+
+  for (int reads = 0; reads < 16 && taken < KATIPO_RBUF_SIZE; reads++) {
+    char *into;
+    size_t room;
+    ssize_t n;
+
+    /* room is never 0, which read would report as end of file: fbuf is
+     * dropped once full, and take_frames leaves rbuf with room. */
+    if (global->fbuf != NULL) {
+      into = global->fbuf + global->fhave;
+      room = global->flen - global->fhave;
+    } else {
+      into = global->rbuf + global->rlen;
+      room = KATIPO_RBUF_SIZE - global->rlen;
+    }
+    /* A frame can be up to 4 GB, but macOS fails a read of more than
+     * INT_MAX bytes outright. */
+    if (room > INT_MAX) {
+      room = INT_MAX;
+    }
+    n = read(fd, into, room);
+    if (n == 0) {
+      exit(-1); /* Erlang closed the port */
+    }
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
       }
+      if (errno == EAGAIN || errno == EWOULDBLOCK) {
+        return;
+      }
+      exit(-1);
     }
 
-    buf = (char *)xmalloc(len);
-    /* evbuffer_remove, under bufferevent_read, returns an int, so a frame
-     * of 2 GiB or more, as a body chunk can be, is read in pieces. */
-    for (data_read = 0; data_read < len;) {
-      size_t want = len - data_read;
-      int got;
+    if (global->fbuf == NULL) {
+      global->rlen += (size_t)n;
+      taken += (size_t)n;
+      take_frames(global);
+    } else {
+      global->fhave += (size_t)n;
+      if (global->fhave == global->flen) {
+        char *buf = global->fbuf;
 
-      if (want > INT_MAX) {
-        want = INT_MAX;
+        global->fbuf = NULL;
+        dispatch_frame(global, buf, global->flen);
+        free(buf);
       }
-      got = evbuffer_remove(input, buf + data_read, want);
-      if (got <= 0) {
-        errx(2, "Wanted to read %u bytes data but got %zu", len, data_read);
-      }
-      data_read += (size_t)got;
     }
+    /* A short read emptied the pipe: wait for the event to fire again
+     * rather than read once more only to be told EAGAIN. */
+    if ((size_t)n < room) {
+      return;
+    }
+  }
+}
 
-    handle_frame(global, buf, len);
-    free(buf);
+/* Read Erlang's frames from fd. Split out of erlang_init for the fuzz
+ * target, which reads them from a pipe of its own. */
+static void erl_input_init(GlobalInfo *global, evutil_socket_t fd) {
+  global->rbuf = xmalloc(KATIPO_RBUF_SIZE);
+  if (evutil_make_socket_nonblocking(fd) < 0) {
+    errx(2, "Could not make the input non-blocking");
+  }
+  global->from_erlang = event_new(global->evbase, fd, EV_READ | EV_PERSIST,
+                                  erl_input, global);
+  if (global->from_erlang == NULL || event_add(global->from_erlang, NULL)) {
+    errx(2, "Could not watch the input");
   }
 }
 
@@ -2214,12 +2294,7 @@ static void erl_error(struct bufferevent *ev, short event, void *ud) {
 }
 
 static void erlang_init(GlobalInfo *global) {
-  global->from_erlang =
-      bufferevent_socket_new(global->evbase, STDIN_FILENO, 0);
-  if (global->from_erlang == NULL) {
-    errx(2, "bufferevent_socket_new");
-  }
-  bufferevent_setcb(global->from_erlang, erl_input, NULL, erl_error, global);
+  erl_input_init(global, STDIN_FILENO);
 
   global->to_erlang = bufferevent_socket_new(global->evbase, STDOUT_FILENO, 0);
   if (global->to_erlang == NULL) {
@@ -2227,8 +2302,6 @@ static void erlang_init(GlobalInfo *global) {
   }
   bufferevent_setcb(global->to_erlang, NULL, NULL, erl_error, global);
 
-  bufferevent_setwatermark(global->from_erlang, EV_READ, 4, 0);
-  bufferevent_enable(global->from_erlang, EV_READ);
   bufferevent_enable(global->to_erlang, EV_WRITE);
 }
 
@@ -2265,7 +2338,6 @@ static void global_init(GlobalInfo *global) {
     errx(2, "curl_share_setopt DNS failed");
   }
   global->timer_event = evtimer_new(global->evbase, timer_cb, global);
-  global->to_get = 0;
   global->ver = curl_version_info(CURLVERSION_NOW);
 
   curl_multi_setopt(global->multi, CURLMOPT_SOCKETFUNCTION, sock_cb);
@@ -2372,7 +2444,9 @@ int main(int argc, char **argv) {
   event_base_dispatch(global.evbase);
 
   /* Cleanup */
-  bufferevent_free(global.from_erlang);
+  event_free(global.from_erlang);
+  free(global.rbuf);
+  free(global.fbuf);
   bufferevent_free(global.to_erlang);
   curl_multi_cleanup(global.multi);
   curl_share_cleanup(global.shobject);
