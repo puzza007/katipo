@@ -39,6 +39,36 @@ fuzz/docker.sh fuzz/build.sh replay
 fuzz/docker.sh fuzz/out/replay/fuzz_request crash-<hash>
 ```
 
+## Regression corpus
+
+`fuzz/corpus/` is a working directory and is not committed.
+`fuzz/regression/<target>/` is: each target's corpus minimised with
+libFuzzer's `-merge=1`, about 970 inputs and 205 KB in all. CI
+replays it through the `replay` binaries under AddressSanitizer and
+UndefinedBehaviorSanitizer and under Valgrind (the `static-analysis-c`
+job). A run can start from it as well as the seeds: libFuzzer reads
+every directory it is given but writes new inputs only to the first, so
+put the working directory first:
+
+```sh
+fuzz/docker.sh fuzz/out/libfuzzer/fuzz_framing -fork=8 \
+    fuzz/corpus/fuzz_framing fuzz/regression/fuzz_framing
+```
+
+To fold a run's finds in, merge both into a fresh directory, which keeps
+only the inputs that add coverage, and replace the old one. libFuzzer
+gives up on a directory that does not exist, so each is created first,
+and the old corpus is replaced only if every merge succeeded:
+
+```sh
+fuzz/docker.sh bash -ec 'rm -rf fuzz/regression.new
+for f in fuzz/fuzz_*.c; do
+  t=$(basename "$f" .c)
+  mkdir -p fuzz/regression.new/$t fuzz/regression/$t fuzz/corpus/$t
+  fuzz/out/libfuzzer/$t -merge=1 fuzz/regression.new/$t fuzz/regression/$t fuzz/corpus/$t
+done' && rm -rf fuzz/regression && mv fuzz/regression.new fuzz/regression
+```
+
 ## Found so far
 
 - Integer options of 2^31 or more were rejected by the port as
